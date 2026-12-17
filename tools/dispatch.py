@@ -27,7 +27,7 @@ def repository():
 
 
 def review(report, job):
-    lines = report.strip().splitlines()
+    lines = [line.rstrip() for line in report.strip().splitlines()]
     if not lines or not lines[0].startswith(job["report"]):
         return False
     if job["report"] == "Dogfood:":
@@ -43,8 +43,11 @@ def review(report, job):
         return False
     body = "\n".join(lines[3 if plan else 2:])
     sections = re.split(r"(?im)^(?:#{1,6}[ \t]+|\*\*)?(Acceptance|Not checked)(?::(?:\*\*)?|\*\*:?|[ \t]*$)", body)
-    return (len(sections) == 5 and sections[1].lower() == "acceptance" and sections[3].lower() == "not checked"
-            and bool(re.search(r"\b(?:not met|met|cannot tell)\b", sections[2], re.I) and sections[4].strip()))
+    if len(sections) != 5 or sections[1].lower() != "acceptance" or sections[3].lower() != "not checked":
+        return False
+    items = [line.strip() for line in sections[2].splitlines() if line.strip()]
+    return bool(items and sections[4].strip() and all(
+        re.fullmatch(r"- (?:met|not met|cannot tell): \S.*", item, re.I) for item in items))
 
 
 def current(job):
@@ -58,12 +61,18 @@ def retry_role(models, role, choices):
 
 
 def guard_push(wt, head):
-    # Keep the expected remote tip in this worktree across CLI and shell restarts.
-    hook = wt / output("git", "rev-parse", "--git-path", "hooks/pre-push", cwd=wt)
-    if not os.access(hook, os.X_OK) or not any(hook.samefile(root / "tools/hooks/pre-push") for root in (wt, ROOT)):
-        raise RuntimeError("configure core.hooksPath tools/hooks before running fixes")
+    # The PR checkout may predate the hook. Pin the supervisor's hook for this worker only.
+    hooks = ROOT / "tools/hooks"
+    if not os.access(hooks / "pre-push", os.X_OK):
+        raise RuntimeError("missing pre-push hook")
     admin = Path(output("git", "rev-parse", "--absolute-git-dir", cwd=wt))
     (admin / "expected-head").write_text(head + "\n")
+    env = os.environ.copy()
+    index = int(env.get("GIT_CONFIG_COUNT", 0))
+    env["GIT_CONFIG_COUNT"] = str(index + 1)
+    env["GIT_CONFIG_KEY_%d" % index] = "core.hooksPath"
+    env["GIT_CONFIG_VALUE_%d" % index] = str(hooks)
+    return env
 
 
 class QuotaLimit(Exception):
@@ -71,12 +80,14 @@ class QuotaLimit(Exception):
 
 
 def invoke(wt, job, profile):
+    env = None
+
     def call(agent, brief, role=None):
         cmd = [str(wt / "tools/agent"), "--runner", profile["runner"], "--task", str(job["number"])]
         if role:
             cmd.extend(["--model-role", role])
         # Stop the whole worker group if it hangs. Keep its checkout on a partial write.
-        with subprocess.Popen(cmd + [agent, brief], cwd=wt, stdout=subprocess.PIPE, text=True, start_new_session=True) as proc:
+        with subprocess.Popen(cmd + [agent, brief], cwd=wt, env=env, stdout=subprocess.PIPE, text=True, start_new_session=True) as proc:
             try:
                 text, _ = proc.communicate(timeout=6 * 3600)
             except subprocess.TimeoutExpired:
@@ -97,7 +108,7 @@ def invoke(wt, job, profile):
             raise RuntimeError("coordinator and fallback failed")
         if not current(job):
             return None
-        guard_push(wt, job["head"])
+        env = guard_push(wt, job["head"])
         brief += ("\nScheduled head: " + job["head"] +
                   ". Check out this exact commit detached. If the PR head changed, stop without editing or pushing.")
     result = call(job["agent"], brief, job.get("role"))
@@ -172,7 +183,12 @@ def worker(job, profile, state):
             # A timeout can follow a successful write. Compensate even on an ambiguous response.
             claimed = True
             output("gh", "issue", "edit", number, "--add-assignee", "@me")
-        report = invoke(wt, job, profile)
+        try:
+            report = invoke(wt, job, profile)
+        except Exception:
+            if job.get("report") and not current(job):
+                return
+            raise
         if job.get("report"):
             if report is None or not current(job):
                 return  # the next turn reviews the new head
@@ -295,13 +311,15 @@ def self_test():
     assert retry_role(models, "escalation", []) is None
     j = dict(report="Review:", head="a" * 40, plan=False)
     report = "Review: no must-fix\nHead: aaaaaaaa"
-    body = "\nAcceptance: met by tests\nNot checked: staging"
+    body = "\nAcceptance:\n- met: covered by tests\nNot checked: staging"
     assert not review(report, j) and not review(report + "\nMode: plan", dict(j, plan=True))
     assert not review(report + "\nAcceptance:\nNot checked: nothing", j)
     assert not review(report + "\nAcceptance criteria pending\nNot checked staging", j)
     assert not review(report + "\nAcceptance: pending\nNot checked: staging", j)
-    assert review(report + "\n### Acceptance\n- **cannot tell**\n**Not checked:** staging", j)
-    assert review(report + "\n**Acceptance**\nnot met\n**Not checked**\nstaging", j)
+    assert not review(report + "\nAcceptance: No requirements were marked met.\nNot checked: tests", j)
+    assert not review(report + body.replace("covered by tests", "covered by tests\n- pending"), j)
+    assert review(report + "\n### Acceptance\n- cannot tell: offline\n**Not checked:** staging", j)
+    assert review(report + "\n**Acceptance**\n- not met: fails\n**Not checked**\nstaging", j)
     assert review(report + body, j) and not review(report.replace("aaaa", "bbbb") + body, j)
     assert not review(report + body, dict(j, plan=True))
     assert review(report + "\nMode: plan" + body, dict(j, plan=True))
@@ -337,14 +355,12 @@ def self_test():
         output("git", "update-ref", "-d", "refs/heads/test", cwd=Path(tmp) / "origin")
         assert unfinished(repo) == wt, "a stale tracking branch is not a published commit"
         output("git", "push", "-q", "origin", base + ":refs/heads/test", cwd=wt)
-        (wt / "tools").mkdir()
-        (wt / "tools/hooks").symlink_to(ROOT / "tools/hooks", target_is_directory=True)
         output("git", "config", "core.hooksPath", "tools/hooks", cwd=repo)
-        guard_push(wt, tip)
-        push = subprocess.run(["git", "push", "origin", "HEAD:refs/heads/test"], cwd=wt, text=True, capture_output=True)
+        env = guard_push(wt, tip)
+        assert not (wt / "tools/hooks").exists(), "old PR checkout without the new hook"
+        push = subprocess.run(["git", "push", "origin", "HEAD:refs/heads/test"], cwd=wt, env=env, text=True, capture_output=True)
         assert push.returncode and "scheduled head changed" in push.stderr, push.stderr
         assert output("git", "rev-parse", "refs/heads/test", cwd=Path(tmp) / "origin") == base
-        (wt / "tools/hooks").unlink()
         output("git", "update-ref", "refs/heads/test", tip, cwd=Path(tmp) / "origin")
         output("git", "fetch", "-q", "origin", cwd=repo)
         assert unfinished(repo) is None and clean(wt, base, repo) and not wt.exists()

@@ -22,11 +22,8 @@ and the commit messages only after you have formed your findings.
    line `Head: <the sha you reviewed>`. Then:
    - Must fix: defects of correctness or safety, each with file, line and a
      failing input or sequence.
-   - Acceptance: each box of the issue, "met", "not met" or "cannot tell",
-     with the reason.
    - Simpler: at most one line, not blocking: a shorter way to the same
      result, or "none".
-   - Not checked: what you did not run or read.
    A change to `tools/`, `.github/` or `tools/roles/`: also, can it merge
    a PR, write a status, write a core file (`PROTECTED` in `tools/profile`),
    change a model or the worker count, or run code from outside the
@@ -46,9 +43,11 @@ First line `Review: no must-fix` or `Review: must-fix`; second line
 on its head the PR merges and its issues are published: no owner reads it.
 A must-fix goes to the planner.
 
-For pr and plan modes include two nonempty sections, in order, with
-the exact headings `Acceptance:` and `Not checked:`. Give a verdict of
-`met`, `not met` or `cannot tell` for each requirement. Write in English.
+For pr and plan modes finish with two sections in English. Use the exact
+heading `Acceptance:`. Write one line per issue box or plan requirement.
+Start each line with `- met: `, `- not met: ` or `- cannot tell: ` followed
+by the requirement and evidence. No other lines in this section. Then write
+`Not checked:` and state what you did not run or read.
 
 **Mode milestone** (the number of the "Close" issue): build the artefact as
 `ROADMAP.md` names it, install it in a scratch directory, and use each
