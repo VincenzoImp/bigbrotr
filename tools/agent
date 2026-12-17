@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Run a BigBrotr worker with the selected agent CLI."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+
+ROOT = Path(__file__).resolve().parent.parent
+ROLES = {"implementer": "workers", "planner": "deep", "reviewer": "review", "sweeper": "sweeper"}
+
+
+def launch(runner, role, model, effort):
+    if runner == "claude":
+        return ["claude", "--print", "--agent", role, "--model", model, "--effort", effort, "--permission-prompts", "none"]
+    return ["codex", "exec", "--sandbox", "workspace-write", "-c", 'approval_policy="never"',
+            "-c", "sandbox_workspace_write.network_access=true",
+            "--model", model, "-c", "model_reasoning_effort=" + json.dumps(effort), "-"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runner", choices=("claude", "codex"), default=os.environ.get("BIGBROTR_RUNNER", "claude"))
+    parser.add_argument("--model-role", choices=(*ROLES.values(), "light", "critical", "escalation"))
+    parser.add_argument("role", choices=ROLES)
+    parser.add_argument("brief", help="issue or PR number and the task to do")
+    args = parser.parse_args()
+    if args.runner not in ("claude", "codex"):
+        parser.error("unsupported runner: " + args.runner)
+
+    env = dict(os.environ, BIGBROTR_RUNNER=args.runner)
+    profile = json.loads(subprocess.check_output([ROOT / "tools/profile", "--json"], cwd=ROOT, env=env))
+    model, effort = profile["models"][args.model_role or ROLES[args.role]].split("/")
+    prompt = args.brief.strip() + "\n"
+    if args.runner == "codex":
+        definition = ROOT / ".claude/agents" / (args.role + ".md")
+        _, separator, instructions = definition.read_text(encoding="utf-8").partition("\n---\n")
+        if not separator:
+            parser.error("worker instructions have no front matter")
+        prompt = instructions.strip() + "\n\nTask brief:\n" + prompt
+    try:
+        return subprocess.run(launch(args.runner, args.role, model, effort), cwd=ROOT, env=env,
+                              input=prompt, text=True).returncode
+    except FileNotFoundError:
+        parser.error(args.runner + " executable not found")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

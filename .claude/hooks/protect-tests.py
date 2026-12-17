@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PreToolUse hook for Bash, Edit and Write: deny a call that can change a protected path.
+"""PreToolUse hook for Bash, Edit, Write and apply_patch: deny a call that can change a protected path.
 
 The protected paths are the Edit(...) deny rules of .claude/settings.json: that list is their only home. A rule on
 an absolute path (Edit(//...): a host path outside the repository) is left to Claude Code and the file system.
@@ -61,7 +61,7 @@ ENV = re.compile(r"""^\s*(\w+=('[^']*'|"[^"]*"|\S)*\s+)*""")  # leading VAR=valu
 HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)(\w+)\1([^\n]*)\n(.*?)\n[ \t]*\2[ \t]*(?=\n|$)", re.S)  # group 4: its body
 CARGO_HOME = re.compile(r"(~|\$HOME|\$\{HOME\}|%s)/\.cargo(?!/config)" % re.escape(os.path.expanduser("~")))  # the user's, not a repository's
 SUBSTITUTED = re.compile(r"\$\(((?:[^()]|\([^()]*\))*)\)|`([^`]*)`|[<>]\(((?:[^()]|\([^()]*\))*)\)")  # $(...), `...`, <(...), >(...) run
-CORE_TOOL = re.compile(r"^(\S*/)?tools/(gate|merge-train|promote|tick|profile)$")  # the core tools: a variable set before one is denied
+CORE_TOOL = re.compile(r"^(\S*/)?tools/(gate|merge-train|promote|tick|profile|agent)$")  # the core tools: a variable set before one is denied
 WRAPPERS = {"env", "command", "exec", "nohup", "nice", "time", "timeout", "taskset", "setsid", "stdbuf", "sh", "bash", "python3", "sudo"}
 SETTERS = {"export", "unset", "source", "."}  # each changes the environment of the commands after it
 SHELLS = {"sh", "bash", "dash", "zsh", "ksh"}
@@ -427,14 +427,36 @@ def self_test():
              "/repo/crates/core/.cargo/config.toml": True, "/repo/crates/store/CLAUDE.md": True,
              os.path.expanduser("~/.cargo/registry/src/x/lib.rs"): False, os.path.expanduser("~/.cargo/config.toml"): True}
     assert all(on_path(f) == want for f, want in files.items()), files
+    assert patch_denied("*** Update File: .codex/hooks.json")
+    assert patch_denied("*** Update File: README.md\n*** Move to: tools/../tools/agent")
+    assert patch_denied("*** Add File: /work/archive/example")
+    assert not patch_denied("*** Update File: docs/guide/agent-runners.md")
     print("self-test ok: %d commands pass, %d are denied, %d deny rules, %d commands of the texts, %d file paths" % (
         len(allowed), len(refused), len(COMMANDS), len(told), len(files)))
+
+
+def patch_denied(patch):
+    paths = re.findall(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$", patch, re.M)
+    if not paths:
+        return True
+    for path in paths:
+        path = os.path.normpath(path.strip())
+        resolved = os.path.realpath(path)
+        if on_path(path) or on_path(resolved) or resolved in ("/work/archive", "/data") or resolved.startswith(("/work/archive/", "/data/")):
+            return True
+    return False
 
 
 def main():
     event = json.load(sys.stdin)
     tool, given = event.get("tool_name"), event.get("tool_input") or {}
-    if denied(given.get("command", "")) if tool == "Bash" else on_path(given.get("file_path", "")):
+    if tool == "Bash":
+        blocked = denied(given.get("command", ""))
+    elif tool == "apply_patch":
+        blocked = patch_denied(given.get("command", ""))
+    else:
+        blocked = on_path(given.get("file_path", ""))
+    if blocked:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": REASON}}))
 
 

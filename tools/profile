@@ -9,6 +9,7 @@ usage: tools/profile                       the values, the row of each parameter
        tools/profile --measure-host        tools/gate full in 1..lanes clean checkouts at once; writes host_slots,
                                            and gate_kb from the first gate, which runs alone
        tools/profile --matrix              the matrix as Markdown (docs/0-profile.md of the playbook holds the same)
+       tools/profile --runner NAME       select the model profile (also BIGBROTR_RUNNER)
        tools/profile --self-test
 
 tools/project.json is the owner's choice, read as committed: a working copy that differs from HEAD is refused.
@@ -72,7 +73,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STAGING_FILE = os.environ.get("BB_STAGING", "/work/staging/current/bigbrotr.toml")  # the size of staging, per release
 VALUES = {"scale": ("small", "medium", "large"), "budget": ("low", "mid", "high"), "stakes": ("normal", "high")}
 KEYS = {"scale", "budget", "stakes", "host_slots", "open_issues", "project", "owner"}
-OPTIONAL = {"models", "review", "close", "gate_kb", "worker_ceiling", "worker_start", "worker_full_after", "lane_cap"}
+OPTIONAL = {"models", "runner_models", "review", "close", "gate_kb", "worker_ceiling", "worker_start", "worker_full_after", "lane_cap"}
 GATE_MARGIN = 1.25    # gate = the measured peak of one full gate x this (start value)
 SAMPLE_S = 0.2        # the sampling interval of the gate's memory
 # The memory of one worker build, KB: measured on the probe. memory.peak of a systemd-run
@@ -81,7 +82,8 @@ SAMPLE_S = 0.2        # the sampling interval of the gate's memory
 # for a larger set (+ axum, sqlx, reqwest, secp256k1, tokio-tungstenite, tracing, proptest); the larger is the value.
 WORKER_BUILD_KB = 2138980
 ROLES = ("coordinator", "coordinator_fallback", "deep", "review", "workers", "sweeper", "light", "critical", "escalation")
-MODEL = re.compile(r"(opus|sonnet|haiku|fable)/(low|medium|high|xhigh|max)")
+MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*/(low|medium|high|xhigh|max|ultra)")
+RUNNERS = ("claude", "codex")
 MATRIX = {  # parameter -> row -> one cell per value, in the order of VALUES
     "scale": {
         "Study depth; one planner session, one page": (
@@ -102,7 +104,7 @@ MATRIX = {  # parameter -> row -> one cell per value, in the order of VALUES
                        "+ every issue of a lane marked critical"),
         "Reviewer PR mode": ("opus/high", "opus/xhigh"),
         "A PR waits for the owner when it changes": ("tests/acceptance, the files Claude Code reads, tools/project.json; "
-                                                     "the other owner's paths get the reviewer", "the core: tests/acceptance, the files Claude Code reads (.claude, .mcp.json), "
+                                                     "the other owner's paths get the reviewer", "the core: tests/acceptance, the agent configuration and instructions, "
                                                      "tools/project.json, tools/profile, gate, merge-train, promote, tick, tools/hooks, .cargo, rust-toolchain.toml"),
         "Done adds, critical lanes": ("-", "oracle or differential check; nightly fuzz per parser; fault injection for durable writes"),
         "Close pass adds": ("-", "mutants on critical paths changed since the previous tag; a full audit before a release that freezes a format")}}
@@ -112,11 +114,11 @@ IN_FORCE = {"Deep roles: planner, reviewer plan and milestone modes, escalation"
             "Light issue: no lane, only the locks docs or plan": "light", "Reviewer PR mode": "review"}  # matrix row -> its role
 CLOSE = {"small": ["simplify"], "medium": ["dogfood", "simplify", "tests"], "large": ["dogfood", "simplify", "tests", "ci"]}
 PREFIXES = CLOSE["large"]
-CLAUDE_FILES = [".claude/settings.json", ".claude/settings.local.json", ".claude/hooks", ".claude/agents", "CLAUDE.md", "CLAUDE.local.md",
-                ".claude/rules", ".claude/commands", ".claude/skills", ".mcp.json"]  # what Claude Code reads in a repository (CLAUDE.md: any)
-PROTECTED = {"normal": ["tests/acceptance", *CLAUDE_FILES, "tools/project.json"],
-             "high": ["tests/acceptance", *CLAUDE_FILES, "tools/project.json", "tools/profile", "tools/gate", "tools/merge-train",
-                      "tools/promote", "tools/tick", "tools/hooks", ".cargo", "rust-toolchain.toml", ".git/green-trees", ".git/loop.log"]}  # the core;
+AGENT_FILES = [".claude/settings.json", ".claude/settings.local.json", ".claude/hooks", ".claude/agents", "CLAUDE.md", "CLAUDE.local.md",
+                ".claude/rules", ".claude/commands", ".claude/skills", ".mcp.json", ".codex"]  # agent configuration and instructions
+PROTECTED = {"normal": ["tests/acceptance", *AGENT_FILES, "tools/project.json"],
+             "high": ["tests/acceptance", *AGENT_FILES, "tools/project.json", "tools/profile", "tools/gate", "tools/merge-train",
+                      "tools/promote", "tools/tick", "tools/agent", "tools/hooks", ".cargo", "rust-toolchain.toml", ".git/green-trees", ".git/loop.log"]}  # the core;
 # .cargo and rust-toolchain.toml set what every check runs (runner, flags, the toolchain). The other process
 # files (tools/next, status, longrun, publish-issues, signs, .github/ISSUE_TEMPLATE) are under the lock process of ROADMAP.md, and
 # .github/workflows under the lock ci: the run changes them by a reviewed PR. The Edit deny rules of .claude/settings.json are the same
@@ -133,6 +135,13 @@ STAMP = re.compile(r"^--- (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z) (.*)")
 
 def cell(param, row, value):
     return MATRIX[param][row][VALUES[param].index(value)]
+
+
+def model_errors(models, field):
+    if not isinstance(models, dict):
+        return ["%s=%r" % (field, models)]
+    return ["%s.%s=%r" % (field, role, value) for role, value in models.items()
+            if role not in ROLES or not isinstance(value, str) or not MODEL.fullmatch(value)]
 
 
 def load(root):
@@ -159,8 +168,17 @@ def load(root):
     if not isinstance(own["owner"], str) or not re.fullmatch(r"[A-Za-z0-9-]+", own["owner"]):
         bad.append("owner=%r" % own["owner"])
     models = own.get("models", {})
-    bad += ["models.%s=%r" % (k, v) for k, v in (models.items() if isinstance(models, dict) else [("", models)])
-            if k not in ROLES or not isinstance(v, str) or not MODEL.fullmatch(v)]
+    bad += model_errors(models, "models")
+    profiles = own.get("runner_models", {})
+    if not isinstance(profiles, dict):
+        bad.append("runner_models=%r" % profiles)
+    else:
+        for runner, roles in profiles.items():
+            field = "runner_models." + runner
+            if runner not in RUNNERS or not isinstance(roles, dict) or set(roles) != set(ROLES):
+                bad.append("%s must define every role for a supported runner" % field)
+            else:
+                bad += model_errors(roles, field)
     bad += ["review=%r" % own["review"]] if own.get("review", "risk") not in ("risk", "every") else []
     close = own.get("close", [])
     bad += ["close=%r" % close] if not isinstance(close, list) or not set(close) <= set(PREFIXES) else []
@@ -249,7 +267,7 @@ def workers(log, c, now, worker_start=3, full_after=None, review="risk"):
             "worker_rule": rule, "ci_signal": bool(flaky or any(x.startswith("gate time") for x in signals))}
 
 
-def profile(root, log=None, now=None):
+def profile(root, log=None, now=None, runner="claude"):
     own = load(root)
     lane_list = lanes(root)
     if log is None:
@@ -272,6 +290,11 @@ def profile(root, log=None, now=None):
               "review": model("stakes", "Reviewer PR mode")}
     models.update(own.get("models", {}))
     models = dict({"critical": models["workers"], "sweeper": models["workers"], "escalation": models["deep"]}, **models)
+    configured = own.get("runner_models", {}).get(runner)
+    if configured is not None:
+        models = configured
+    elif runner != "claude":
+        sys.exit("tools/profile: no model profile for " + runner)
     cap = own.get("lane_cap", 1)
     lane_cap = dict({"default": 1}, **cap) if isinstance(cap, dict) else {"default": cap}
     return dict(own, **w, lanes=len(lane_list), ceiling=ceiling, fit=fit, builds=budget, gate_slots=slots, C=c, S=min(c, own.get("worker_start", 3)),
@@ -351,7 +374,7 @@ def gh_count(what):
     return len(json.loads(run.stdout))
 
 
-def check(root, p, offline):
+def check(root, p, offline, runner="claude"):
     rows, warn = [], []
     for name, cap in WORDS.items():
         path = os.path.join(root, name)
@@ -364,11 +387,13 @@ def check(root, p, offline):
     for name, value in wanted(p).items():
         path = os.path.join(root, ".claude", "agents", name + ".md")
         text = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
-        rows.append((".claude/agents/%s.md, words" % name, len(text.split()), AGENT_WORDS))
-        got = "/".join(re.search(r"^%s: (\S+)" % k, text, re.M).group(1) if re.search(r"^%s: (\S+)" % k, text, re.M) else "?" for k in ("model", "effort"))
-        rows.append((".claude/agents/%s.md" % name, got, value))
-    settings = json.load(open(os.path.join(root, ".claude", "settings.json"), encoding="utf-8"))
-    rows.append((".claude/settings.json", "%s/%s" % (settings.get("model"), settings.get("effortLevel")), p["models"]["coordinator"]))
+        rows.append((".claude/agents/%s.md, words" % name, len(text.split()) if text else None, AGENT_WORDS))
+        if runner == "claude":
+            got = "/".join(re.search(r"^%s: (\S+)" % k, text, re.M).group(1) if re.search(r"^%s: (\S+)" % k, text, re.M) else "?" for k in ("model", "effort"))
+            rows.append((".claude/agents/%s.md" % name, got, value))
+    if runner == "claude":
+        settings = json.load(open(os.path.join(root, ".claude", "settings.json"), encoding="utf-8"))
+        rows.append((".claude/settings.json", "%s/%s" % (settings.get("model"), settings.get("effortLevel")), p["models"]["coordinator"]))
     rows += memory(root, p["host_slots"], workers=p.get("builds", 0)) or []
     kb, source = gate_memory(root)
     if kb is not None:
@@ -760,6 +785,21 @@ def self_test():
                 raise AssertionError("a bad %s was read" % key)
             except SystemExit as error:
                 assert "bad value" in str(error) or "unknown key" in str(error), error
+        codex = dict.fromkeys(ROLES, "example-model-2/high")
+        source = dict(own, runner_models={"codex": codex})
+        path = os.path.join(root, "tools", "project.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(source, f)
+        assert profile(root, runner="codex")["models"] == codex
+        assert profile(root)["models"]["workers"] != codex["workers"]
+        del codex["escalation"]
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(source, f)
+        try:
+            load(root)
+            raise AssertionError("an incomplete runner profile was read")
+        except SystemExit as error:
+            assert "runner_models.codex must define every role" in str(error), error
     print("self-test ok")
 
 
@@ -769,18 +809,23 @@ def main():
                        ("--offline", "with --check: skip the GitHub counts"), ("--measure-host", "measure host_slots and gate_kb"),
                        ("--matrix", "print the matrix as Markdown"), ("--self-test", "offline test in a temporary directory")):
         ap.add_argument(flag, action="store_true", help=text)
+    ap.add_argument("--runner", choices=RUNNERS, default=os.environ.get("BIGBROTR_RUNNER", "claude"))
     opt = ap.parse_args()
+    if opt.runner not in RUNNERS:
+        ap.error("unsupported runner: " + opt.runner)
+    if opt.apply and opt.runner != "claude":
+        ap.error("--apply writes Claude settings. Other runners read the profile at launch.")
     if opt.self_test:
         return self_test()
     if opt.matrix:
         return print(matrix())
-    p = profile(ROOT)
+    p = profile(ROOT, runner=opt.runner)
     if opt.json:
         return print(json.dumps(p))
     if opt.apply:
         return apply(ROOT, p)
     if opt.check:
-        sys.exit(1 if check(ROOT, p, opt.offline) else 0)
+        sys.exit(1 if check(ROOT, p, opt.offline, opt.runner) else 0)
     if opt.measure_host:
         return measure(ROOT, p)
     print(report(p))

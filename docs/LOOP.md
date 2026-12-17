@@ -119,3 +119,5 @@ A red hosted run stops nothing: each failed job opens its reporter issue and
 the hard rule of `AGENTS.md`, and the run goes on.
 
 Stop by hand: `tools/tick --stop "by hand"`. Resume: `tools/tick --start A,B`.
+
+For a worker handoff between Claude Code and Codex, see [Agent runners](guide/agent-runners.md).

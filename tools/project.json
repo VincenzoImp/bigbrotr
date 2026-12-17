@@ -24,6 +24,19 @@
     "sweeper": "opus/high",
     "escalation": "fable/high"
   },
+  "runner_models": {
+    "codex": {
+      "coordinator": "gpt-6.2-sol/high",
+      "coordinator_fallback": "gpt-6.3-astra/high",
+      "deep": "gpt-6.2-sol/high",
+      "review": "gpt-6.2-sol/high",
+      "workers": "gpt-6.2-sol/medium",
+      "light": "gpt-6.2-sol/medium",
+      "critical": "gpt-6.2-sol/high",
+      "sweeper": "gpt-6.2-sol/high",
+      "escalation": "gpt-6.3-astra/high"
+    }
+  },
   "review": "every",
   "close": [
     "dogfood",
