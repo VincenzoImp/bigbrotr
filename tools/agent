@@ -46,6 +46,7 @@ def codex_hooks():
 
 def check(runner):
     if runner == "claude":
+        subprocess.run(["claude", "--version"], check=True, stdout=subprocess.DEVNULL, timeout=15)
         if not runpy.run_path(str(ROOT / "tools/tick"))["trusted"](common().parent):
             sys.exit("tools/agent: open Claude Code in the main checkout and check project trust")
     elif runner == "codex":
@@ -158,7 +159,7 @@ def main():
         check(runner)
         print(runner + " project check passed")
         return 0
-    agents = dict(profile["agents"], coordinator=dict(role="coordinator", max_turns=3, delegate=False))
+    agents = profile["agents"]
     if args.role not in agents or not args.brief or not args.brief.strip():
         parser.error("expected a role and a task brief")
     agent = agents[args.role]
@@ -169,7 +170,10 @@ def main():
     model, effort = profile["models"][key].split("/")
     env = dict(os.environ, **profile["worker_env"], BIGBROTR_RUNNER=runner, BIGBROTR_AGENT=args.role)
     definition = ROOT / "tools/roles" / (args.role + ".md")
-    prompt = definition.read_text().strip() + "\n\nTask brief:\n" + args.brief.strip() + "\n"
+    prompt = definition.read_text().strip() + "\n\nWrite project output and reports in English."
+    if not agent["delegate"]:
+        prompt += " Do not delegate."
+    prompt += "\n\nTask brief:\n" + args.brief.strip() + "\n"
     argv = launch(runner, args.role, model, effort, agent)
     start = time.monotonic()
     row = dict(time=datetime.datetime.now(datetime.timezone.utc).isoformat(), task=args.task, agent=args.role,

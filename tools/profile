@@ -25,7 +25,10 @@ Optional keys (BigBrotr: DECISIONS.md, the process rows):
   gate_kb      the peak memory of one full gate in KB (--measure-host): the largest sum of the resident set sizes of
                the gate's process tree, sampled every 0.2 s. Without it the gate memory is assumed: the LIMIT of
                tools/gate.
-  models       role -> "model/effort", over the matrix. Roles: coordinator, coordinator_fallback (tools/tick starts the
+  runners      CLI -> models by alias and optional overrides by role. default_runner selects one.
+  roles        role -> "alias/effort". agents sets the worker role, delegation and turn limit.
+  worker_env   common build limits for both runners.
+  models       legacy role -> "model/effort", over the matrix. Roles: coordinator, coordinator_fallback (tools/tick starts the
                session once more with it after two fast ends; default opus/high), deep (planner, reviewer plan mode),
                review (reviewer pr mode), workers (implementer), sweeper, light, critical (an issue with the label
                critical: its implementer, its fixes and its reviews), escalation (a fix from the round of the escalation
@@ -160,6 +163,9 @@ def resolve(own, runner):
                 ("gpt-", "o1", "o3", "o4") if runner == "codex" else ("claude-", "opus", "sonnet", "haiku", "fable")):
             raise ValueError("wrong model for " + runner)
     result = {}
+    for spec in roles.values():
+        if spec.split("/")[0] not in aliases:
+            raise ValueError("unresolved alias for " + runner)
     for key, spec in dict(roles, **overrides).items():
         name, effort = spec.split("/")
         result[key] = aliases[name] + "/" + effort
@@ -197,10 +203,10 @@ def load(root):
                 raise ValueError("select a default runner and remove legacy models")
             for runner in own["runners"]:
                 resolve(own, runner)
-            if set(own["agents"]) != set(ROLE):
+            if not isinstance(own["agents"], dict) or set(own["agents"]) != set(ROLE) | {"coordinator"}:
                 raise ValueError("define all worker agents")
             for name, agent in own["agents"].items():
-                if (set(agent) != {"role", "max_turns", "delegate"} or agent["role"] not in ROLES or
+                if (not isinstance(agent, dict) or set(agent) != {"role", "max_turns", "delegate"} or agent["role"] not in ROLES or
                         type(agent["max_turns"]) != int or agent["max_turns"] < 1 or type(agent["delegate"]) != bool):
                     raise ValueError("invalid agent " + name)
             env = own["worker_env"]
@@ -383,6 +389,10 @@ def apply(root, p):
             text = open(path, encoding="utf-8").read()
             new = front(text, *value.split("/"))
             if "agents" in p:
+                agent = p["agents"][name]
+                tools = re.search(r"^tools: (.*)", new, re.M)[1].split(", ")
+                tools = [t for t in tools if t != "Agent"] + ["Agent"] * agent["delegate"]
+                new = re.sub(r"^tools: .*", "tools: " + ", ".join(tools), new, flags=re.M)
                 new = re.sub(r"^maxTurns: .*", "maxTurns: %d" % p["agents"][name]["max_turns"], new, flags=re.M)
             if new != text:
                 open(path, "w", encoding="utf-8").write(new)
@@ -418,6 +428,10 @@ def check(root, p, offline, runner="claude"):
             rows.append((name, None, cap))
     if not offline:
         rows += [("open issues", gh_count("issues"), p["open_issues"]), ("open milestones", gh_count("milestones"), p["open_milestones"])]
+    if "agents" in p:
+        path = os.path.join(root, "tools", "roles", "coordinator.md")
+        count = len(open(path, encoding="utf-8").read().split()) if os.path.isfile(path) else 0
+        rows.append(("coordinator words", count or None, AGENT_WORDS))
     for name, value in wanted(p).items():
         path = os.path.join(root, ".claude", "agents", name + ".md")
         text = open(path, encoding="utf-8").read() if os.path.exists(path) else ""

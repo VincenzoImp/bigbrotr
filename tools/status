@@ -116,7 +116,7 @@ def screen(head, runs, verified, prs, loop, hooks, run, wave, prof=None, milesto
     if prof:
         lines.append("profile %s/%s/%s  workers %d (%d while READY issues wait); signals: %s" % (
             prof["scale"], prof["budget"], prof["stakes"], prof["workers"], prof["workers_raised"], ", ".join(prof["signals"]) or "none"))
-    current = wave.split(":")[0]
+    current = wave.split(":")[0].split()[0]
     if milestones and today:
         lines.append(pace(current, milestones, today))
     after = "no milestone is open" if current == "none" else "the current milestone is " + current
@@ -270,7 +270,8 @@ def main():
     os.chdir(sh("git", "rev-parse", "--show-toplevel") or ".")
     git_dir = sh("git", "rev-parse", "--git-common-dir")
     at = lambda name: os.path.join(git_dir, name)
-    beat(at("loop.beat"))
+    if not opt.json:
+        beat(at("loop.beat"))
     pid = open(at("loop.pid")).read().strip() if os.path.exists(at("loop.pid")) else ""
     alive = pid.isdigit() and "tick" in sh("ps", "-p", pid, "-o", "command=")
     loop = ("STOPPED: " + (open(at("loop.stop")).read().strip() or "by hand") if os.path.exists(at("loop.stop"))

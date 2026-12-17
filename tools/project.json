@@ -48,6 +48,11 @@
     "escalation": "advanced/high"
   },
   "agents": {
+    "coordinator": {
+      "role": "coordinator",
+      "max_turns": 3,
+      "delegate": false
+    },
     "implementer": {
       "role": "workers",
       "max_turns": 150,

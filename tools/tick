@@ -167,6 +167,9 @@ def start(milestones, runner=None):
         stages = milestones.replace(",", " ").split()
         if not stages or not all(re.fullmatch(r"[a-zA-Z0-9._-]+", m) for m in stages):
             sys.exit("tools/tick: expected milestone identifiers, for example v0.2,v0.3")
+        state = Path(at("loop-jobs"))
+        if state.is_dir() and any(state.iterdir()):
+            sys.exit("tools/tick: inspect retained worktrees in " + str(state))
         if runner:
             subprocess.run([os.path.join(ROOT, "tools/profile"), "--runner", runner, "--json"],
                            cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
@@ -237,6 +240,8 @@ def self_test():
                 p.kill(); p.wait()
                 return None
             return open(g("loop.log")).read()
+        assert tick("--supervise").returncode == 2 and tick("--resume").returncode != 0
+        assert tick("--start", "v0.1", "--runner", "bad").returncode == 2
         out = tick("--start", "v0.1,v0.2")
         assert out.returncode == 0 and open(g("loop.run")).read().strip() == "v0.1 v0.2" and "not started" in out.stdout, out
         text = supervised('echo "$@" >> %s; exit 0' % g("args"))
@@ -285,7 +290,20 @@ def self_test():
                      lambda t: os.path.exists(g("beats")))
         age = re.search(r"session end: stop, exit -?\d+, (\d+) s", text)
         assert "no beat" not in text and age and int(age.group(1)) >= 2, "8. a session that beats goes on past BEAT: %s" % text
-    print("self-test ok: 8 cases")
+        # Select a saved runner with the actual profile, without starting tmux or contacting either service.
+        for path in ("tools/project.json", "tools/profile", "ROADMAP.md"):
+            shutil.copy(os.path.join(ROOT, path), os.path.join(tmp, path))
+        assert tick("--resume", "--runner", "codex").returncode == 0
+        assert open(g("loop.runner")).read().strip() == "codex"
+        assert tick("--resume").returncode == 0 and open(g("loop.runner")).read().strip() == "codex"
+        with open(g("loop.lock"), "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            assert tick("--resume", "--runner", "claude").returncode != 0
+            assert open(g("loop.runner")).read().strip() == "codex"
+        assert tick("--resume", "--runner", "claude").returncode == 0
+        assert open(g("loop.runner")).read().strip() == "claude"
+        assert open(g("loop.run")).read().strip() == "v0.1"
+    print("self-test ok: native sessions, runner handoff and locking")
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -318,6 +336,8 @@ def main():
     if opt.runner:
         ap.error("--runner requires --start, --resume or --dry-run")
     if opt.supervise:
+        if not Path(at("loop.run")).exists():
+            ap.error("no run saved, use --start first")
         global TESTING
         TESTING = opt.test_timing
         with exclusive():

@@ -115,6 +115,7 @@ soak    = the staging instance exists (BB_STAGING, default /work/staging/current
           has no "Soak:" comment in the last SOAK_HOURS: the sweeper reads staging and opens one correctness issue
           per defect (docs/LOOP.md). None while fixes come first.
 A failed gh call runs again, up to TRIES times, PAUSE seconds apart (about one call in 60 times out); then exit 1.
+--json prints the scheduled jobs and assigned issues for tools/status.
 --locks prints the lanes and locks that FLIGHT issues hold: a maintenance agent leaves those paths alone.
 --all lists the blocked issues of later milestones too.
 """
@@ -578,7 +579,7 @@ def actions(rows, milestone, prof, now, close=None, comments=(), merged=0, restr
     for r in studies:
         if r not in nearby:
             n = r[1]["number"]
-            job("issue", "planner", n, "Study issue #%d." % n, claim=True)
+            job("issue", "planner", n, "Study issue #%d. If a measurement is queued, add needs-time before returning." % n, claim=True)
     for n, issues, why in spec:
         job("spec", "planner", n, "Replan PR #%d for issues %s. Read its Spec conflict line." % (n, issues))
     if not restructure:
