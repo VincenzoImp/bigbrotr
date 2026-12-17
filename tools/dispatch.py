@@ -42,9 +42,9 @@ def review(report, job):
     if not head or not job["head"].startswith(head[1]) or job["plan"] != plan:
         return False
     body = "\n".join(lines[3 if plan else 2:])
-    sections = re.split(r"(?im)^[#* \-]*(Acceptance|Not checked)\b[:* \-]*", body)
+    sections = re.split(r"(?im)^(?:#{1,6}[ \t]+|\*\*)?(Acceptance|Not checked)(?::(?:\*\*)?|\*\*:?|[ \t]*$)", body)
     return (len(sections) == 5 and sections[1].lower() == "acceptance" and sections[3].lower() == "not checked"
-            and bool(sections[2].strip() and sections[4].strip()))
+            and bool(re.search(r"\b(?:not met|met|cannot tell)\b", sections[2], re.I) and sections[4].strip()))
 
 
 def current(job):
@@ -52,9 +52,22 @@ def current(job):
                                       "--jq", 'select(.state == "OPEN") | .headRefOid') == job["head"]
 
 
-def retry_role(models, role):
+def retry_role(models, role, choices):
     name = models[role].split("/")[0]
-    return next((key for key in ("escalation", "review", "workers") if models[key].split("/")[0] != name), None)
+    return next((key for key in choices if models[key].split("/")[0] != name), None)
+
+
+def guard_push(wt, head):
+    # Keep the expected remote tip in this worktree across CLI and shell restarts.
+    hook = wt / output("git", "rev-parse", "--git-path", "hooks/pre-push", cwd=wt)
+    if not os.access(hook, os.X_OK) or not any(hook.samefile(root / "tools/hooks/pre-push") for root in (wt, ROOT)):
+        raise RuntimeError("configure core.hooksPath tools/hooks before running fixes")
+    admin = Path(output("git", "rev-parse", "--absolute-git-dir", cwd=wt))
+    (admin / "expected-head").write_text(head + "\n")
+
+
+class QuotaLimit(Exception):
+    """Wait for quota before restarting the wave."""
 
 
 def invoke(wt, job, profile):
@@ -79,19 +92,24 @@ def invoke(wt, job, profile):
                 brief += "\n" + reply.stdout.strip()
                 break
         else:
+            if reply.returncode == 75:
+                raise QuotaLimit("coordinator usage limit")
             raise RuntimeError("coordinator and fallback failed")
         if not current(job):
-            return ""
+            return None
+        guard_push(wt, job["head"])
         brief += ("\nScheduled head: " + job["head"] +
                   ". Check out this exact commit detached. If the PR head changed, stop without editing or pushing.")
     result = call(job["agent"], brief, job.get("role"))
     if result.returncode == 75:
         if not current(job):
-            return ""
+            return None
         role = job.get("role") or profile["agents"][job["agent"]]["role"]
-        retry = retry_role(profile["models"], role)
+        retry = retry_role(profile["models"], role, profile.get("usage_retry", []))
         if retry:
             result = call(job["agent"], brief, retry)
+    if result.returncode == 75:
+        raise QuotaLimit("worker usage limit")
     if result.returncode:
         raise RuntimeError("agent failed")
     return result.stdout.strip()
@@ -101,9 +119,14 @@ def published(wt, base=None):
     if output("git", "status", "--porcelain", cwd=wt):
         return False
     head = output("git", "rev-parse", "HEAD", cwd=wt)
-    if head != base and not output("git", "branch", "-r", "--contains", head, "--list", "origin/*", cwd=wt):
+    if head == base:
+        return True
+    known = output("git", "for-each-ref", "--format=%(objectname)", "--contains", head, "refs/remotes/origin", cwd=wt)
+    if not known:
         return False
-    return True
+    # A branch may have disappeared or been rewritten since the last fetch.
+    live = output("git", "ls-remote", "--heads", "origin", cwd=wt)
+    return not set(known.splitlines()).isdisjoint(line.split()[0] for line in live.splitlines())
 
 
 def unfinished(repo):
@@ -151,11 +174,11 @@ def worker(job, profile, state):
             output("gh", "issue", "edit", number, "--add-assignee", "@me")
         report = invoke(wt, job, profile)
         if job.get("report"):
+            if report is None or not current(job):
+                return  # the next turn reviews the new head
             if not review(report, job):
                 raise RuntimeError("invalid review or wrong head")
             kind = "pr" if "head" in job else "issue"
-            if not current(job):
-                return  # the next turn reviews the new head
             output("gh", kind, "comment", number, "--body-file", "-", body=report)
     finally:
         try:
@@ -217,7 +240,7 @@ def supervise(directory, runner, log, stop, poll=5, interval=120):
                     except Exception as error:
                         log("failed %s: %s" % (key, error))
                         failures[key] = failures.get(key, 0) + 1
-                        if failures[key] >= 3 or isinstance(error, Retained):
+                        if failures[key] >= 3 or isinstance(error, (Retained, QuotaLimit)):
                             stop("worker " + key + " failed: " + str(error))
             if train and train.poll() is not None:
                 if train.returncode in (3, 4):
@@ -266,14 +289,19 @@ def supervise(directory, runner, log, stop, poll=5, interval=120):
 
 def self_test():
     models = dict(review="standard/high", workers="standard/medium", escalation="advanced/high")
-    assert retry_role(models, "workers") == "escalation"
-    assert retry_role(models, "escalation") == "review"
-    assert retry_role(dict(models, escalation="standard/high"), "workers") is None
+    assert retry_role(models, "workers", ["review", "workers"]) is None
+    assert retry_role(models, "workers", ["escalation"]) == "escalation"
+    assert retry_role(models, "escalation", ["review"]) == "review"
+    assert retry_role(models, "escalation", []) is None
     j = dict(report="Review:", head="a" * 40, plan=False)
     report = "Review: no must-fix\nHead: aaaaaaaa"
     body = "\nAcceptance: met by tests\nNot checked: staging"
     assert not review(report, j) and not review(report + "\nMode: plan", dict(j, plan=True))
     assert not review(report + "\nAcceptance:\nNot checked: nothing", j)
+    assert not review(report + "\nAcceptance criteria pending\nNot checked staging", j)
+    assert not review(report + "\nAcceptance: pending\nNot checked: staging", j)
+    assert review(report + "\n### Acceptance\n- **cannot tell**\n**Not checked:** staging", j)
+    assert review(report + "\n**Acceptance**\nnot met\n**Not checked**\nstaging", j)
     assert review(report + body, j) and not review(report.replace("aaaa", "bbbb") + body, j)
     assert not review(report + body, dict(j, plan=True))
     assert review(report + "\nMode: plan" + body, dict(j, plan=True))
@@ -304,6 +332,21 @@ def self_test():
         output("git", "init", "--bare", "-q", str(Path(tmp) / "origin"))
         output("git", "remote", "add", "origin", str(Path(tmp) / "origin"), cwd=repo)
         output("git", "push", "-q", "origin", "HEAD:refs/heads/test", cwd=wt)
+        assert unfinished(repo) is None
+        tip = output("git", "rev-parse", "HEAD", cwd=wt)
+        output("git", "update-ref", "-d", "refs/heads/test", cwd=Path(tmp) / "origin")
+        assert unfinished(repo) == wt, "a stale tracking branch is not a published commit"
+        output("git", "push", "-q", "origin", base + ":refs/heads/test", cwd=wt)
+        (wt / "tools").mkdir()
+        (wt / "tools/hooks").symlink_to(ROOT / "tools/hooks", target_is_directory=True)
+        output("git", "config", "core.hooksPath", "tools/hooks", cwd=repo)
+        guard_push(wt, tip)
+        push = subprocess.run(["git", "push", "origin", "HEAD:refs/heads/test"], cwd=wt, text=True, capture_output=True)
+        assert push.returncode and "scheduled head changed" in push.stderr, push.stderr
+        assert output("git", "rev-parse", "refs/heads/test", cwd=Path(tmp) / "origin") == base
+        (wt / "tools/hooks").unlink()
+        output("git", "update-ref", "refs/heads/test", tip, cwd=Path(tmp) / "origin")
+        output("git", "fetch", "-q", "origin", cwd=repo)
         assert unfinished(repo) is None and clean(wt, base, repo) and not wt.exists()
     print("self-test ok")
 

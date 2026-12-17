@@ -7,7 +7,12 @@
 # A push to main passes only with PROMOTE=1, which tools/promote sets. This stops
 # a mistake, not an attack: the ruleset on main forbids force-push and deletion.
 other=no
-while read -r _ _ ref _; do
+expected=$(git rev-parse --git-path expected-head) || exit 1
+while read -r _ _ ref old; do
+  if [ -f "$expected" ] && [ "$old" != "$(cat "$expected")" ]; then
+    echo "pre-push: scheduled head changed for $ref" >&2
+    exit 1
+  fi
   case "$ref" in
     refs/heads/main)
       [ "${PROMOTE:-}" = 1 ] || { echo "pre-push: only tools/promote moves main" >&2; exit 1; } ;;

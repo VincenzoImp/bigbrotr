@@ -28,6 +28,7 @@ Optional keys (BigBrotr: DECISIONS.md, the process rows):
   runners      CLI -> models by alias and optional overrides by role. default_runner selects one.
   roles        role -> "alias/effort". agents sets the worker role, delegation and turn limit.
   worker_env   common build limits for both runners.
+  usage_retry  ordered roles allowed for one retry on a different model after a usage limit.
   models       legacy role -> "model/effort", over the matrix. Roles: coordinator, coordinator_fallback (tools/tick starts the
                session once more with it after two fast ends; default opus/high), deep (planner, reviewer plan mode),
                review (reviewer pr mode), workers (implementer), sweeper, light, critical (an issue with the label
@@ -76,7 +77,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STAGING_FILE = os.environ.get("BB_STAGING", "/work/staging/current/bigbrotr.toml")  # the size of staging, per release
 VALUES = {"scale": ("small", "medium", "large"), "budget": ("low", "mid", "high"), "stakes": ("normal", "high")}
 KEYS = {"scale", "budget", "stakes", "host_slots", "open_issues", "project", "owner"}
-OPTIONAL = {"models", "runners", "default_runner", "roles", "agents", "worker_env", "review", "close", "gate_kb", "worker_ceiling", "worker_start", "worker_full_after", "lane_cap"}
+OPTIONAL = {"models", "runners", "default_runner", "roles", "agents", "worker_env", "usage_retry", "review", "close", "gate_kb", "worker_ceiling", "worker_start", "worker_full_after", "lane_cap"}
 GATE_MARGIN = 1.25    # gate = the measured peak of one full gate x this (start value)
 SAMPLE_S = 0.2        # the sampling interval of the gate's memory
 # The memory of one worker build, KB: measured on the probe. memory.peak of a systemd-run
@@ -198,12 +199,15 @@ def load(root):
         bad.append("owner=%r" % own["owner"])
     models = own.get("models", {})
     bad += model_errors(models, "models")
-    if set(own) & {"runners", "roles", "default_runner", "agents", "worker_env"}:
+    if set(own) & {"runners", "roles", "default_runner", "agents", "worker_env", "usage_retry"}:
         try:
             if "models" in own or not isinstance(own["runners"], dict) or own["default_runner"] not in own["runners"]:
                 raise ValueError("select a default runner and remove legacy models")
             for runner in own["runners"]:
                 resolve(own, runner)
+            retry = own.get("usage_retry", [])
+            if not isinstance(retry, list) or any(role not in ROLES for role in retry):
+                raise ValueError("usage_retry must list known roles")
             if not isinstance(own["agents"], dict) or set(own["agents"]) != set(ROLE) | {"coordinator"}:
                 raise ValueError("define all worker agents")
             for name, agent in own["agents"].items():
@@ -849,6 +853,13 @@ def self_test():
                 assert "bad value" in str(error) or "unknown key" in str(error), error
         config = json.load(open(os.path.join(ROOT, "tools/project.json")))
         if "runners" in config:
+            for retry in ("workers", ["unknown"], []):
+                open(os.path.join(root, "tools/project.json"), "w").write(json.dumps(dict(config, usage_retry=retry)))
+                try:
+                    load(root)
+                    assert retry == []
+                except SystemExit as error:
+                    assert retry and "usage_retry" in str(error), error
             for runner in config["runners"]:
                 assert set(resolve(config, runner)) == set(ROLES)
             config["runners"]["codex"]["overrides"] = {"review": "advanced/medium"}

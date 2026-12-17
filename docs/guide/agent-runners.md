@@ -73,7 +73,9 @@ loop with the default profile. Specify the runner for shared scheduling.
 
 The supervisor creates one linked worktree per job beside the checkout.
 It removes a clean worktree only when its head is the starting commit or
-is reachable from an origin branch. A dirty checkout or unpublished
+is reachable from a known branch tip still present on origin. If local
+tracking branches are stale, fetch and verify the commits before cleanup.
+A dirty checkout or unpublished
 commit stops the run. Inspect `git worktree list` and the corresponding
 record under `$(git rev-parse --git-common-dir)/loop-jobs/`. Each record
 names the worktree, base, runner and task number.
@@ -97,10 +99,15 @@ PR, as in the native loop. A pushed issue branch appears in the next brief.
   and PR head and reads the head again before posting. The train decides
   whether a review counts. A changed head gets a fresh review.
 * For a fix, a short coordinator call turns the status record into a brief.
-  Two failures select the same runner's coordinator fallback once. A worker
-  usage limit gets one retry on a different model when available. The runner
-  stays fixed. The supervisor stops after three consecutive failed turns
-  for a job or tool, or a train exit of 3 or 4.
+  Two failures select the same runner's coordinator fallback once.
+  The worktree records the scheduled PR head. The pre-push hook checks
+  the remote tip against that commit before it runs the fast gate.
+* On a worker usage limit, the supervisor tries the first role in
+  `usage_retry` that uses a different model on the same runner, once.
+  The default allows an advanced worker to retry on the standard model.
+  With no eligible role or a second usage limit, the supervisor drains
+  and stops. Resume when quota returns. Other stop conditions include
+  three consecutive failed turns for a job or tool and train exit 3 or 4.
 * A stop drains work. A restart reloads the code after the drain. A changed
   runner policy, six hours or 100 active turns also request a restart.
 
@@ -114,6 +121,7 @@ Edit [tools/project.json](../../tools/project.json) under the owner rules.
 | `runners.NAME.models` | Translate aliases such as `standard` into CLI model names |
 | `roles` | Shared `alias/effort` for each scheduling decision |
 | `runners.NAME.overrides` | Optional per-runner replacement for selected roles |
+| `usage_retry` | Ordered worker fallback roles, or `[]` to disable retries |
 | `agents` | Default role, delegation, Claude `max_turns` and Codex `max_items` per job |
 | `worker_env` | Shared Cargo, Rust test and compiler cache settings |
 

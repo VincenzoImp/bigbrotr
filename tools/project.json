@@ -22,6 +22,7 @@
   ],
   "gate_kb": 228060,
   "default_runner": "claude",
+  "usage_retry": ["review", "workers"],
   "runners": {
     "claude": {
       "models": {
