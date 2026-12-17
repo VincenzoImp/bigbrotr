@@ -73,7 +73,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STAGING_FILE = os.environ.get("BB_STAGING", "/work/staging/current/bigbrotr.toml")  # the size of staging, per release
 VALUES = {"scale": ("small", "medium", "large"), "budget": ("low", "mid", "high"), "stakes": ("normal", "high")}
 KEYS = {"scale", "budget", "stakes", "host_slots", "open_issues", "project", "owner"}
-OPTIONAL = {"models", "runner_models", "review", "close", "gate_kb", "worker_ceiling", "worker_start", "worker_full_after", "lane_cap"}
+OPTIONAL = {"models", "runners", "default_runner", "roles", "agents", "worker_env", "review", "close", "gate_kb", "worker_ceiling", "worker_start", "worker_full_after", "lane_cap"}
 GATE_MARGIN = 1.25    # gate = the measured peak of one full gate x this (start value)
 SAMPLE_S = 0.2        # the sampling interval of the gate's memory
 # The memory of one worker build, KB: measured on the probe. memory.peak of a systemd-run
@@ -82,7 +82,7 @@ SAMPLE_S = 0.2        # the sampling interval of the gate's memory
 # for a larger set (+ axum, sqlx, reqwest, secp256k1, tokio-tungstenite, tracing, proptest); the larger is the value.
 WORKER_BUILD_KB = 2138980
 ROLES = ("coordinator", "coordinator_fallback", "deep", "review", "workers", "sweeper", "light", "critical", "escalation")
-MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*/(low|medium|high|xhigh|max|ultra)")
+MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*/(low|medium|high|xhigh|max)")
 RUNNERS = ("claude", "codex")
 MATRIX = {  # parameter -> row -> one cell per value, in the order of VALUES
     "scale": {
@@ -115,7 +115,7 @@ IN_FORCE = {"Deep roles: planner, reviewer plan and milestone modes, escalation"
 CLOSE = {"small": ["simplify"], "medium": ["dogfood", "simplify", "tests"], "large": ["dogfood", "simplify", "tests", "ci"]}
 PREFIXES = CLOSE["large"]
 AGENT_FILES = [".claude/settings.json", ".claude/settings.local.json", ".claude/hooks", ".claude/agents", "CLAUDE.md", "CLAUDE.local.md",
-                ".claude/rules", ".claude/commands", ".claude/skills", ".mcp.json", ".codex"]  # agent configuration and instructions
+                ".claude/rules", ".claude/commands", ".claude/skills", ".mcp.json", ".codex", ".agents", "AGENTS.override.md", "tools/roles", "tools/dispatch.py"]  # agent configuration and instructions
 PROTECTED = {"normal": ["tests/acceptance", *AGENT_FILES, "tools/project.json"],
              "high": ["tests/acceptance", *AGENT_FILES, "tools/project.json", "tools/profile", "tools/gate", "tools/merge-train",
                       "tools/promote", "tools/tick", "tools/agent", "tools/hooks", ".cargo", "rust-toolchain.toml", ".git/green-trees", ".git/loop.log"]}  # the core;
@@ -144,6 +144,28 @@ def model_errors(models, field):
             if role not in ROLES or not isinstance(value, str) or not MODEL.fullmatch(value)]
 
 
+def resolve(own, runner):
+    entry = own["runners"][runner]
+    if runner not in RUNNERS or not isinstance(entry, dict) or set(entry) - {"models", "overrides"}:
+        raise ValueError("unsupported runner or keys")
+    aliases = entry["models"]
+    roles = own["roles"]
+    overrides = entry.get("overrides", {})
+    if not isinstance(aliases, dict) or not aliases or not isinstance(overrides, dict) or not isinstance(roles, dict):
+        raise ValueError("models, roles and overrides must be objects")
+    if set(roles) != set(ROLES) or model_errors(roles, "roles") or model_errors(overrides, "overrides"):
+        raise ValueError("define every role and use alias/effort")
+    for value in aliases.values():
+        if not isinstance(value, str) or not MODEL.fullmatch(value + "/high") or not value.startswith(
+                ("gpt-", "o1", "o3", "o4") if runner == "codex" else ("claude-", "opus", "sonnet", "haiku", "fable")):
+            raise ValueError("wrong model for " + runner)
+    result = {}
+    for key, spec in dict(roles, **overrides).items():
+        name, effort = spec.split("/")
+        result[key] = aliases[name] + "/" + effort
+    return result
+
+
 def load(root):
     """The committed tools/project.json, or the working copy when it is not committed yet."""
     path = os.path.join(root, "tools", "project.json")
@@ -169,16 +191,24 @@ def load(root):
         bad.append("owner=%r" % own["owner"])
     models = own.get("models", {})
     bad += model_errors(models, "models")
-    profiles = own.get("runner_models", {})
-    if not isinstance(profiles, dict):
-        bad.append("runner_models=%r" % profiles)
-    else:
-        for runner, roles in profiles.items():
-            field = "runner_models." + runner
-            if runner not in RUNNERS or not isinstance(roles, dict) or set(roles) != set(ROLES):
-                bad.append("%s must define every role for a supported runner" % field)
-            else:
-                bad += model_errors(roles, field)
+    if set(own) & {"runners", "roles", "default_runner", "agents", "worker_env"}:
+        try:
+            if "models" in own or not isinstance(own["runners"], dict) or own["default_runner"] not in own["runners"]:
+                raise ValueError("select a default runner and remove legacy models")
+            for runner in own["runners"]:
+                resolve(own, runner)
+            if set(own["agents"]) != set(ROLE):
+                raise ValueError("define all worker agents")
+            for name, agent in own["agents"].items():
+                if (set(agent) != {"role", "max_turns", "delegate"} or agent["role"] not in ROLES or
+                        type(agent["max_turns"]) != int or agent["max_turns"] < 1 or type(agent["delegate"]) != bool):
+                    raise ValueError("invalid agent " + name)
+            env = own["worker_env"]
+            if not isinstance(env, dict) or any(not re.fullmatch(r"(?:CARGO_BUILD_JOBS|RUST_TEST_THREADS|RUSTC_WRAPPER|SCCACHE_[A-Z_]+)", k)
+                                               or not isinstance(v, str) for k, v in env.items()):
+                raise ValueError("invalid build environment")
+        except (KeyError, TypeError, ValueError) as error:
+            bad.append("runner configuration: %s" % error)
     bad += ["review=%r" % own["review"]] if own.get("review", "risk") not in ("risk", "every") else []
     close = own.get("close", [])
     bad += ["close=%r" % close] if not isinstance(close, list) or not set(close) <= set(PREFIXES) else []
@@ -267,7 +297,7 @@ def workers(log, c, now, worker_start=3, full_after=None, review="risk"):
             "worker_rule": rule, "ci_signal": bool(flaky or any(x.startswith("gate time") for x in signals))}
 
 
-def profile(root, log=None, now=None, runner="claude"):
+def profile(root, log=None, now=None, runner=None):
     own = load(root)
     lane_list = lanes(root)
     if log is None:
@@ -290,10 +320,10 @@ def profile(root, log=None, now=None, runner="claude"):
               "review": model("stakes", "Reviewer PR mode")}
     models.update(own.get("models", {}))
     models = dict({"critical": models["workers"], "sweeper": models["workers"], "escalation": models["deep"]}, **models)
-    configured = own.get("runner_models", {}).get(runner)
-    if configured is not None:
-        models = configured
-    elif runner != "claude":
+    runner = runner or own.get("default_runner", "claude")
+    if runner in own.get("runners", {}):
+        models = resolve(own, runner)
+    elif runner != "claude" or "runners" in own:
         sys.exit("tools/profile: no model profile for " + runner)
     cap = own.get("lane_cap", 1)
     lane_cap = dict({"default": 1}, **cap) if isinstance(cap, dict) else {"default": cap}
@@ -302,7 +332,7 @@ def profile(root, log=None, now=None, runner="claude"):
                 protected=PROTECTED[own["stakes"]], owner_paths=OWNER_PATHS, plan_paths=lock_paths(root, "plan"),
                 open_issues=own["open_issues"] or int(model("scale", "Open issues, the whole train (open_issues 0)")),
                 open_milestones=len(lanes(root, "Release train")) or OPEN_MILESTONES, close=own.get("close") or CLOSE[own["scale"]],
-                models=models)
+                models=models, runner=runner)
 
 
 def report(p):
@@ -343,7 +373,7 @@ def front(text, model, effort):
 
 
 def wanted(p):
-    return {name: p["models"][ROLE[name]] for name in ROLE}
+    return {name: p["models"][p["agents"][name]["role"] if "agents" in p else ROLE[name]] for name in ROLE}
 
 
 def apply(root, p):
@@ -352,13 +382,17 @@ def apply(root, p):
         if os.path.exists(path):
             text = open(path, encoding="utf-8").read()
             new = front(text, *value.split("/"))
+            if "agents" in p:
+                new = re.sub(r"^maxTurns: .*", "maxTurns: %d" % p["agents"][name]["max_turns"], new, flags=re.M)
             if new != text:
                 open(path, "w", encoding="utf-8").write(new)
                 print("set  %-12s %s" % (name, value))
     path = os.path.join(root, ".claude", "settings.json")
     settings = json.load(open(path, encoding="utf-8"))
     model, effort = p["models"]["coordinator"].split("/")
-    if (settings.get("model"), settings.get("effortLevel")) != (model, effort):
+    if (settings.get("model"), settings.get("effortLevel")) != (model, effort) or settings.get("env") != p.get("worker_env"):
+        if "worker_env" in p:
+            settings["env"] = p["worker_env"]
         settings.update(model=model, effortLevel=effort)
         open(path, "w", encoding="utf-8").write(json.dumps(settings, indent=2) + "\n")
         print("set  coordinator  %s  (.claude/settings.json)" % p["models"]["coordinator"])
@@ -387,12 +421,23 @@ def check(root, p, offline, runner="claude"):
     for name, value in wanted(p).items():
         path = os.path.join(root, ".claude", "agents", name + ".md")
         text = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
-        rows.append((".claude/agents/%s.md, words" % name, len(text.split()) if text else None, AGENT_WORDS))
+        content = text
+        if "agents" in p:
+            shared = os.path.join(root, "tools", "roles", name + ".md")
+            content = open(shared, encoding="utf-8").read() if os.path.isfile(shared) else ""
+            if runner == "claude":
+                agent = p["agents"][name]
+                rows.append((name + " native role", str("tools/roles/" + name + ".md" in text and
+                    ("maxTurns: %d" % agent["max_turns"]) in text.splitlines() and
+                    any(("Agent" in l) == agent["delegate"] for l in text.splitlines() if l.startswith("tools: "))), "True"))
+        rows.append((name + " words", len(content.split()) if content.strip() else None, AGENT_WORDS))
         if runner == "claude":
             got = "/".join(re.search(r"^%s: (\S+)" % k, text, re.M).group(1) if re.search(r"^%s: (\S+)" % k, text, re.M) else "?" for k in ("model", "effort"))
             rows.append((".claude/agents/%s.md" % name, got, value))
     if runner == "claude":
         settings = json.load(open(os.path.join(root, ".claude", "settings.json"), encoding="utf-8"))
+        if "worker_env" in p:
+            rows.append(("native build environment", str(settings.get("env") == p["worker_env"]), "True"))
         rows.append((".claude/settings.json", "%s/%s" % (settings.get("model"), settings.get("effortLevel")), p["models"]["coordinator"]))
     rows += memory(root, p["host_slots"], workers=p.get("builds", 0)) or []
     kb, source = gate_memory(root)
@@ -785,21 +830,27 @@ def self_test():
                 raise AssertionError("a bad %s was read" % key)
             except SystemExit as error:
                 assert "bad value" in str(error) or "unknown key" in str(error), error
-        codex = dict.fromkeys(ROLES, "example-model-2/high")
-        source = dict(own, runner_models={"codex": codex})
-        path = os.path.join(root, "tools", "project.json")
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(source, f)
-        assert profile(root, runner="codex")["models"] == codex
-        assert profile(root)["models"]["workers"] != codex["workers"]
-        del codex["escalation"]
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(source, f)
-        try:
-            load(root)
-            raise AssertionError("an incomplete runner profile was read")
-        except SystemExit as error:
-            assert "runner_models.codex must define every role" in str(error), error
+        config = json.load(open(os.path.join(ROOT, "tools/project.json")))
+        if "runners" in config:
+            for runner in config["runners"]:
+                assert set(resolve(config, runner)) == set(ROLES)
+            config["runners"]["codex"]["overrides"] = {"review": "advanced/medium"}
+            assert resolve(config, "codex")["review"] == config["runners"]["codex"]["models"]["advanced"] + "/medium"
+            for bad in ({"deep": "unknown/high"}, {"light": "standard/ultra"}, {"bogus": "standard/high"}):
+                config["runners"]["codex"]["overrides"] = bad
+                try:
+                    resolve(config, "codex")
+                except (KeyError, ValueError):
+                    continue
+                raise AssertionError(bad)
+            del config["roles"]["deep"]
+            config["runners"]["codex"]["overrides"] = {}
+            try:
+                resolve(config, "codex")
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("an incomplete profile was read")
     print("self-test ok")
 
 
@@ -809,23 +860,23 @@ def main():
                        ("--offline", "with --check: skip the GitHub counts"), ("--measure-host", "measure host_slots and gate_kb"),
                        ("--matrix", "print the matrix as Markdown"), ("--self-test", "offline test in a temporary directory")):
         ap.add_argument(flag, action="store_true", help=text)
-    ap.add_argument("--runner", choices=RUNNERS, default=os.environ.get("BIGBROTR_RUNNER", "claude"))
+    ap.add_argument("--runner", choices=RUNNERS, default=os.environ.get("BIGBROTR_RUNNER"))
     opt = ap.parse_args()
-    if opt.runner not in RUNNERS:
+    if opt.runner and opt.runner not in RUNNERS:
         ap.error("unsupported runner: " + opt.runner)
-    if opt.apply and opt.runner != "claude":
+    if opt.apply and opt.runner not in (None, "claude"):
         ap.error("--apply writes Claude settings. Other runners read the profile at launch.")
     if opt.self_test:
         return self_test()
     if opt.matrix:
         return print(matrix())
-    p = profile(ROOT, runner=opt.runner)
+    p = profile(ROOT, runner="claude" if opt.apply else opt.runner)
     if opt.json:
         return print(json.dumps(p))
     if opt.apply:
         return apply(ROOT, p)
     if opt.check:
-        sys.exit(1 if check(ROOT, p, opt.offline, opt.runner) else 0)
+        sys.exit(1 if check(ROOT, p, opt.offline, p["runner"]) else 0)
     if opt.measure_host:
         return measure(ROOT, p)
     print(report(p))

@@ -13,30 +13,6 @@
   },
   "project": 0,
   "owner": "VincenzoImp",
-  "models": {
-    "coordinator": "opus/high",
-    "coordinator_fallback": "fable/high",
-    "deep": "opus/high",
-    "review": "opus/high",
-    "workers": "opus/medium",
-    "light": "opus/medium",
-    "critical": "opus/high",
-    "sweeper": "opus/high",
-    "escalation": "fable/high"
-  },
-  "runner_models": {
-    "codex": {
-      "coordinator": "gpt-6.2-sol/high",
-      "coordinator_fallback": "gpt-6.3-astra/high",
-      "deep": "gpt-6.2-sol/high",
-      "review": "gpt-6.2-sol/high",
-      "workers": "gpt-6.2-sol/medium",
-      "light": "gpt-6.2-sol/medium",
-      "critical": "gpt-6.2-sol/high",
-      "sweeper": "gpt-6.2-sol/high",
-      "escalation": "gpt-6.3-astra/high"
-    }
-  },
   "review": "every",
   "close": [
     "dogfood",
@@ -44,5 +20,61 @@
     "tests",
     "ci"
   ],
-  "gate_kb": 228060
+  "gate_kb": 228060,
+  "default_runner": "claude",
+  "runners": {
+    "claude": {
+      "models": {
+        "standard": "opus",
+        "advanced": "fable"
+      }
+    },
+    "codex": {
+      "models": {
+        "standard": "gpt-6.2-sol",
+        "advanced": "gpt-6.3-astra"
+      }
+    }
+  },
+  "roles": {
+    "coordinator": "standard/high",
+    "coordinator_fallback": "advanced/high",
+    "deep": "standard/high",
+    "review": "standard/high",
+    "workers": "standard/medium",
+    "light": "standard/medium",
+    "critical": "standard/high",
+    "sweeper": "standard/high",
+    "escalation": "advanced/high"
+  },
+  "agents": {
+    "implementer": {
+      "role": "workers",
+      "max_turns": 150,
+      "delegate": false
+    },
+    "planner": {
+      "role": "deep",
+      "max_turns": 150,
+      "delegate": true
+    },
+    "reviewer": {
+      "role": "review",
+      "max_turns": 60,
+      "delegate": true
+    },
+    "sweeper": {
+      "role": "sweeper",
+      "max_turns": 80,
+      "delegate": false
+    }
+  },
+  "worker_env": {
+    "CARGO_BUILD_JOBS": "2",
+    "RUST_TEST_THREADS": "4",
+    "RUSTC_WRAPPER": "sccache",
+    "SCCACHE_DIR": "/work/cache/sccache",
+    "SCCACHE_CACHE_SIZE": "40G",
+    "SCCACHE_IGNORE_SERVER_IO_ERROR": "1"
+  }
 }

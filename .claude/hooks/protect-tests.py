@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """PreToolUse hook for Bash, Edit, Write and apply_patch: deny a call that can change a protected path.
 
-The protected paths are the Edit(...) deny rules of .claude/settings.json: that list is their only home. A rule on
-an absolute path (Edit(//...): a host path outside the repository) is left to Claude Code and the file system.
+The protected paths are the Edit(...) deny rules of .claude/settings.json: that list is their only home. Absolute rules
+(Edit(//...)) name protected host directories.
 Edit and Write: denied when the file is on a protected path, at any depth (a worktree too).
 Bash: the command is split at ;, &, |, && and || outside quotes, as the shell splits it. A part that names a
 protected path passes only when it is a known read-only command (ls, cat, grep, cut, sort, sed -n with no w or
@@ -14,7 +14,7 @@ Also denied: rm, mv or a git restore of a parent directory, cd into one or into 
 of core.hooksPath to anything but tools/hooks (any case of the key, also by GIT_CONFIG_* words). And the
 Bash(...) deny rules of the same file, each command part matched as Claude Code matches it (* is any text), with
 and without its leading VAR=value words, in any letter case. The self-test checks every rule; the commands
-that the texts tell agents to run (AGENTS.md, docs/LOOP.md, .claude/agents) are checked against it: none is
+that the texts tell agents to run (AGENTS.md, docs/LOOP.md, tools/roles) are checked against it: none is
 denied. A parent directory (tests, tools, .claude, ...) counts only as a repository path: relative to the repository root
 (the commands run there), or absolute under a repository root (CLAUDE_PROJECT_DIR, a .claude/worktrees/<name>
 worktree, a directory with .git); crates/store/tests or target/debug/tests is not tests. An absolute path
@@ -41,6 +41,7 @@ import sys
 
 RULES = json.loads((pathlib.Path(__file__).resolve().parent.parent / "settings.json").read_text(encoding="utf-8"))["permissions"]["deny"]
 PROTECTED = [re.sub(r"^\**/|/\*\*$", "", r[5:-1]) for r in RULES if r.startswith("Edit(") and not r.startswith("Edit(//")]
+HOST = [r[6:-4] for r in RULES if r.startswith("Edit(//") and r.endswith("/**)")]
 COMMANDS = [r[5:-1] for r in RULES if r.startswith("Bash(")]
 PARENTS = sorted({"/".join(p.split("/")[:n]) for p in PROTECTED for n in range(1, len(p.split("/")))})
 READ_ONLY = re.compile(r"((sh |bash |python3 )?(\S*/)?tools/[\w-]+( |$)|((sh|bash)( -\w+)* |python3 )?(\S*/)?tests/acceptance/[\w./*-]+( |$)"
@@ -112,6 +113,8 @@ def words(part):
 
 def on_path(path):
     path = CARGO_HOME.sub(r"\1/cargo-home", path)
+    if any(path == base or path.startswith(base + "/") for base in HOST):
+        return True
     return any(("/" + path).endswith("/" + p) or "/%s/" % p in "/" + path for p in PROTECTED)
 
 
@@ -214,6 +217,11 @@ def can_change(part):
     if HOOKS_PATH.search(part) or rule_hit(part):
         return True
     part = LEAD.sub("", ENV.sub("", part))
+    for base in HOST:
+        # Keep host rules absolute. A repository's tests/data is unrelated to /data.
+        if re.search(r"""(?:^|[\s'"=><(])""" + re.escape(base) + r"""(?:/|$|[\s'"])""", part):
+            if ">" in part or WRITES.search(part) or not re.match(r"^(?:ls|cat|stat|head|tail|wc|grep|rg|test)\b", part):
+                return True
     if tagging(part):
         return True
     if part.split()[:1] == ["sed"] and re.search(r"[wW]\s*['\"]?(\S*/)?(%s)\b" % "|".join(map(re.escape, PROTECTED)), part):
@@ -295,10 +303,10 @@ SEEN = [  # 21 real commands of the first run. A replay of all its 667 distinct 
 
 
 def commands(root):
-    """The backticked commands of AGENTS.md, docs/LOOP.md and .claude/agents/*.md: a span whose first word is gh, git,
+    """The backticked commands of AGENTS.md, docs/LOOP.md and tools/roles/*.md: a span whose first word is gh, git,
     cargo, docker, sh or python3, or an executable file of the repository (tools/next, tests/acceptance/run, ...)."""
     out = []
-    for f in [root / "AGENTS.md", root / "docs" / "LOOP.md", *sorted((root / ".claude" / "agents").glob("*.md"))]:
+    for f in [root / "AGENTS.md", root / "docs" / "LOOP.md", *sorted((root / "tools" / "roles").glob("*.md"))]:
         for span in re.findall(r"`([^`\n]+)`", f.read_text(encoding="utf-8") if f.exists() else ""):
             first = (root / span.split()[0]) if span.split() else root
             if span.split()[0] in ("gh", "git", "cargo", "docker", "sh", "python3") or first.is_file() and os.access(first, os.X_OK):
@@ -427,6 +435,10 @@ def self_test():
              "/repo/crates/core/.cargo/config.toml": True, "/repo/crates/store/CLAUDE.md": True,
              os.path.expanduser("~/.cargo/registry/src/x/lib.rs"): False, os.path.expanduser("~/.cargo/config.toml"): True}
     assert all(on_path(f) == want for f, want in files.items()), files
+    for base in ("/data", "/work/archive"):
+        assert denied("echo x > " + base + "/test") and denied("touch '" + base + "/test'")
+        assert on_path(base) and patch_denied("*** Delete File: " + base + "/test")
+    assert not denied("cat /work/archive/example") and not denied("touch tests/data/example")
     assert patch_denied("*** Update File: .codex/hooks.json")
     assert patch_denied("*** Update File: README.md\n*** Move to: tools/../tools/agent")
     assert patch_denied("*** Add File: /work/archive/example")
@@ -442,7 +454,7 @@ def patch_denied(patch):
     for path in paths:
         path = os.path.normpath(path.strip())
         resolved = os.path.realpath(path)
-        if on_path(path) or on_path(resolved) or resolved in ("/work/archive", "/data") or resolved.startswith(("/work/archive/", "/data/")):
+        if on_path(path) or on_path(resolved):
             return True
     return False
 
@@ -456,6 +468,9 @@ def main():
         blocked = patch_denied(given.get("command", ""))
     else:
         blocked = on_path(given.get("file_path", ""))
+    if os.environ.get("BIGBROTR_AGENT") == "reviewer":
+        blocked = blocked or tool in ("Edit", "Write", "apply_patch") or bool(re.search(
+            r"\b(?:git\s+(?:commit|push)|gh\s+(?:pr|issue)\s+(?:comment|edit|merge|close|create|review))\b", given.get("command", "")))
     if blocked:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": REASON}}))
 
