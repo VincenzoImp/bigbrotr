@@ -41,13 +41,13 @@ def review(report, job):
     plan = len(lines) > 2 and lines[2] == "Mode: plan"
     if not head or not job["head"].startswith(head[1]) or job["plan"] != plan:
         return False
-    body = "\n".join(lines[3 if plan else 2:])
-    sections = re.split(r"(?im)^(?:#{1,6}[ \t]+|\*\*)?(Acceptance|Not checked)(?::(?:\*\*)?|\*\*:?|[ \t]*$)", body)
-    if len(sections) != 5 or sections[1].lower() != "acceptance" or sections[3].lower() != "not checked":
+    body = [line for line in lines[3 if plan else 2:] if line]
+    if body.count("Acceptance:") != 1 or body.count("Not checked:") != 1:
         return False
-    items = [line.strip() for line in sections[2].splitlines() if line.strip()]
-    return bool(items and sections[4].strip() and all(
-        re.fullmatch(r"- (?:met|not met|cannot tell): \S.*", item, re.I) for item in items))
+    end = body.index("Not checked:")
+    items = body[body.index("Acceptance:") + 1:end]
+    return bool(items and body[end + 1:] and all(
+        re.fullmatch(r"- (?:met|not met|cannot tell): \S.*", item) for item in items))
 
 
 def current(job):
@@ -311,15 +311,17 @@ def self_test():
     assert retry_role(models, "escalation", []) is None
     j = dict(report="Review:", head="a" * 40, plan=False)
     report = "Review: no must-fix\nHead: aaaaaaaa"
-    body = "\nAcceptance:\n- met: covered by tests\nNot checked: staging"
+    body = "\nAcceptance:\n- met: covered by tests\nNot checked:\nstaging"
     assert not review(report, j) and not review(report + "\nMode: plan", dict(j, plan=True))
     assert not review(report + "\nAcceptance:\nNot checked: nothing", j)
     assert not review(report + "\nAcceptance criteria pending\nNot checked staging", j)
     assert not review(report + "\nAcceptance: pending\nNot checked: staging", j)
     assert not review(report + "\nAcceptance: No requirements were marked met.\nNot checked: tests", j)
     assert not review(report + body.replace("covered by tests", "covered by tests\n- pending"), j)
-    assert review(report + "\n### Acceptance\n- cannot tell: offline\n**Not checked:** staging", j)
-    assert review(report + "\n**Acceptance**\n- not met: fails\n**Not checked**\nstaging", j)
+    assert not review(report + body.replace(":\n-", ": -"), j)
+    assert not review(report + body.replace("- met:", "- MET:"), j)
+    assert not review(report + body.replace("staging", ""), j)
+    assert review(report + body.replace("- met:", "- cannot tell: offline\n- not met:"), j)
     assert review(report + body, j) and not review(report.replace("aaaa", "bbbb") + body, j)
     assert not review(report + body, dict(j, plan=True))
     assert review(report + "\nMode: plan" + body, dict(j, plan=True))

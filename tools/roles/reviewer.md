@@ -43,11 +43,12 @@ First line `Review: no must-fix` or `Review: must-fix`; second line
 on its head the PR merges and its issues are published: no owner reads it.
 A must-fix goes to the planner.
 
-For pr and plan modes finish with two sections in English. Use the exact
-heading `Acceptance:`. Write one line per issue box or plan requirement.
+For pr and plan modes finish with two sections in English. Write the exact
+headings `Acceptance:` and `Not checked:` on separate lines, without Markdown.
+Under `Acceptance:` write one line per issue box or plan requirement.
 Start each line with `- met: `, `- not met: ` or `- cannot tell: ` followed
-by the requirement and evidence. No other lines in this section. Then write
-`Not checked:` and state what you did not run or read.
+by the requirement and evidence. No other lines in this section. Under
+`Not checked:` state what you did not run or read.
 
 **Mode milestone** (the number of the "Close" issue): build the artefact as
 `ROADMAP.md` names it, install it in a scratch directory, and use each
