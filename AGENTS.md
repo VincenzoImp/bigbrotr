@@ -19,7 +19,7 @@ Dependencies only, no dates: `ROADMAP.md`, "How the work is ordered".
 
 ## Worker loop
 
-A session is the coordinator (`docs/LOOP.md`) unless started as the implementer of issue `N`, which:
+A session is the coordinator (`docs/LOOP.md`) unless given a worker role. An implementer of issue `N`:
 
 1. Reads `gh issue view N --comments`. One issue = one branch (`N-slug`: the pushed one of an earlier run, else new from `origin/dev`) = one PR = one complete mechanism in its lane.
 2. Makes it work end to end, then right: tests on real engines, clean code.
@@ -30,7 +30,7 @@ A session is the coordinator (`docs/LOOP.md`) unless started as the implementer 
 ## Hard rules
 
 - Nothing without a wave issue. New work enters only for a red `dev`, a security or correctness defect (label `correctness`), a failing exit criterion, or a change that an issue waits for (the leftover rule below); else a finding line on the "Hardening" or "Close" issue, or a one-sentence `later` issue.
-- Never edit an issue after work starts; leftovers are one new issue per lane, same milestone, one box each; a change of another lane that they wait for goes in the issue of that lane, on their `Depends on:` line (`.claude/agents/implementer.md`, step 4).
+- Never edit an issue after work starts; leftovers are one new issue per lane, same milestone, one box each; a change of another lane that they wait for goes in the issue of that lane, on their `Depends on:` line (`tools/roles/implementer.md`, step 4).
 - Never relax a criterion or weaken a test. A check looks wrong: say so in the PR.
 - Never merge, tag or write a status by hand, push with `--no-verify`, or push to `main`.
 - A file outside every lane changes only under its lock. A core file (`PROTECTED` in `tools/profile`) is the owner's: a defect in it is a `needs-owner` issue.

@@ -2,6 +2,7 @@
 """The early signs as numbers: one line each, with the threshold of the playbook. Read-only.
 
 usage: tools/signs [SINCE] [--json]   SINCE: the date of the last milestone close, YYYY-MM-DD (default: 14 days ago)
+       tools/signs --agents [SINCE]     local usage by runner, role, model and effort
        tools/signs --tokens [SINCE]     tokens per merged PR, from the Claude Code transcripts of this repository
        tools/signs --self-test
 
@@ -120,6 +121,25 @@ def rows(since):
     return out
 
 
+def agent_totals(lines, since):
+    totals = {}
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue  # a writer may still be appending the last line
+        if row["time"][:10] < since:
+            continue
+        key = tuple(row[k] for k in ("runner", "agent", "role", "model", "effort"))
+        values = totals.setdefault(key, dict(runs=0, failed=0, missing_usage=0, seconds=0, input=0, cached=0, output=0))
+        values["runs"] += 1
+        values["failed"] += int(bool(row["exit"]))
+        values["missing_usage"] += int("input" not in row)
+        for k in ("seconds", "input", "cached", "output"):
+            values[k] += row.get(k, 0)
+    return {" ".join(k): v for k, v in sorted(totals.items())}
+
+
 def self_test():
     log = ("--- 2026-01-01T10:00Z train\ngate: green in 40s (train of 2)\ngate: red in 700s (dev alone)\n"
            "--- 2026-01-02T10:00Z session exit 0 cost 1.25 turns 3\n--- 2025-12-30T10:00Z worker #4 done cost 9.00 turns 3\n"
@@ -132,6 +152,11 @@ def self_test():
     assert use == {"12-count": [17, 100, 4], "dev": [8, 7, 2], "13-x": [2, 1, 2]}, use
     assert per_pr(use, {12}) == (121, 121, 22), per_pr(use, {12})
     assert ages(["2026-01-09T00:00:00Z", "2025-12-20T00:00:00Z", "2025-10-01"], datetime.date(2026, 1, 10)) == "1 under 7 d, 1 under 30 d, 1 older"
+    row = dict(time="2026-03-01", runner="codex", agent="planner", role="deep", model="example", effort="high", exit=0, seconds=3)
+    lines = [json.dumps(dict(row, input=4, cached=6, output=2)), json.dumps(dict(row, exit=1))]
+    assert agent_totals(lines, "2026-03-01")["codex planner deep example high"] == dict(
+        runs=2, failed=1, missing_usage=1, seconds=6, input=4, cached=6, output=2)
+    assert not agent_totals(lines, "2026-03-02")
     print("self-test ok")
 
 
@@ -139,11 +164,20 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("since", nargs="?", default=(datetime.date.today() - datetime.timedelta(days=14)).isoformat())
     ap.add_argument("--json", action="store_true", help="print the rows as JSON")
+    ap.add_argument("--agents", action="store_true", help="local launcher usage for both runners")
     ap.add_argument("--tokens", action="store_true", help="tokens per merged PR from the Claude Code transcripts")
     ap.add_argument("--self-test", action="store_true", help="offline test of the log reading")
     opt = ap.parse_args()
     if opt.self_test:
         return self_test()
+    if opt.agents:
+        path = os.path.join(git("rev-parse", "--git-common-dir").strip(), "agent-usage.jsonl")
+        totals = agent_totals(open(path, encoding="utf-8") if os.path.exists(path) else [], opt.since)
+        if opt.json:
+            return print(json.dumps(totals))
+        for key, counts in totals.items():
+            print(key, " ".join("%s=%s" % pair for pair in counts.items()))
+        return
     if opt.tokens:
         root = git("rev-parse", "--show-toplevel").strip() or "."
         files = list(transcripts(root))

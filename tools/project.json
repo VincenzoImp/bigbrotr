@@ -13,17 +13,6 @@
   },
   "project": 0,
   "owner": "VincenzoImp",
-  "models": {
-    "coordinator": "opus/high",
-    "coordinator_fallback": "fable/high",
-    "deep": "opus/high",
-    "review": "opus/high",
-    "workers": "opus/medium",
-    "light": "opus/medium",
-    "critical": "opus/high",
-    "sweeper": "opus/high",
-    "escalation": "fable/high"
-  },
   "review": "every",
   "close": [
     "dogfood",
@@ -31,5 +20,72 @@
     "tests",
     "ci"
   ],
-  "gate_kb": 228060
+  "gate_kb": 228060,
+  "default_runner": "claude",
+  "usage_retry": ["review", "workers"],
+  "runners": {
+    "claude": {
+      "models": {
+        "standard": "opus",
+        "advanced": "fable"
+      }
+    },
+    "codex": {
+      "models": {
+        "standard": "gpt-6.2-sol",
+        "advanced": "gpt-6.3-astra"
+      }
+    }
+  },
+  "roles": {
+    "coordinator": "standard/high",
+    "coordinator_fallback": "advanced/high",
+    "deep": "standard/high",
+    "review": "standard/high",
+    "workers": "standard/medium",
+    "light": "standard/medium",
+    "critical": "standard/high",
+    "sweeper": "standard/high",
+    "escalation": "advanced/high"
+  },
+  "agents": {
+    "coordinator": {
+      "role": "coordinator",
+      "max_turns": 3,
+      "max_items": 3,
+      "delegate": false
+    },
+    "implementer": {
+      "role": "workers",
+      "max_turns": 150,
+      "max_items": 150,
+      "delegate": false
+    },
+    "planner": {
+      "role": "deep",
+      "max_turns": 150,
+      "max_items": 150,
+      "delegate": true
+    },
+    "reviewer": {
+      "role": "review",
+      "max_turns": 60,
+      "max_items": 60,
+      "delegate": true
+    },
+    "sweeper": {
+      "role": "sweeper",
+      "max_turns": 80,
+      "max_items": 80,
+      "delegate": false
+    }
+  },
+  "worker_env": {
+    "CARGO_BUILD_JOBS": "2",
+    "RUST_TEST_THREADS": "4",
+    "RUSTC_WRAPPER": "sccache",
+    "SCCACHE_DIR": "/work/cache/sccache",
+    "SCCACHE_CACHE_SIZE": "40G",
+    "SCCACHE_IGNORE_SERVER_IO_ERROR": "1"
+  }
 }

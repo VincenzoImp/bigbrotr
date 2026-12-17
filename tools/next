@@ -115,6 +115,7 @@ soak    = the staging instance exists (BB_STAGING, default /work/staging/current
           has no "Soak:" comment in the last SOAK_HOURS: the sweeper reads staging and opens one correctness issue
           per defect (docs/LOOP.md). None while fixes come first.
 A failed gh call runs again, up to TRIES times, PAUSE seconds apart (about one call in 60 times out); then exit 1.
+--json prints the scheduled jobs and assigned issues for tools/status.
 --locks prints the lanes and locks that FLIGHT issues hold: a maintenance agent leaves those paths alone.
 --all lists the blocked issues of later milestones too.
 """
@@ -535,7 +536,7 @@ def reviews(names, comments, diff=changed):
     return out
 
 def actions(rows, milestone, prof, now, close=None, comments=(), merged=0, restructure=False, days=0, first=False,
-            spec=(), record=(), soak=False, early=(), branches=None, publish=(), report=False):
+            spec=(), record=(), soak=False, early=(), branches=None, publish=(), report=False, jobs=None):
     """The action lines. milestone: the milestone of close; close: its open "Close" issue; comments: its comments,
     oldest first; merged, days: PRs merged and days since the last sweep or close-pass comment, or since close was
     opened; first: "fixes first" is on; spec: conflicts(); record: the "due" names of reviews(); soak: the staging
@@ -543,6 +544,10 @@ def actions(rows, milestone, prof, now, close=None, comments=(), merged=0, restr
     number -> a pushed branch "N-slug" (an earlier implementer ended with no PR: the next one continues it);
     publish: the unpublished files of plan/wave (unpublished()); report: the close pass of close is done, no report yet."""
     out, model = [], prof["models"]
+    def job(key, agent, number, brief, **extra):
+        if jobs is not None:
+            jobs.append(dict(key=key + "-" + str(number), agent=agent, number=number, brief=brief, **extra))
+
     # a study takes no worker slot (the planner runs it), but a claimed one of the next stage with no PR holds its worker (5)
     flight = sum(r[0] == "FLIGHT" and (not study(r[1]) or r[1].get("next") and not r[1].get("pr")) for r in rows)
     studies = [r for r in rows if r[0] == "READY" and study(r[1]) or r[1].get("measured")]  # a result: in flight, any stage
@@ -556,8 +561,14 @@ def actions(rows, milestone, prof, now, close=None, comments=(), merged=0, restr
     up = lambda i: " model=" + model["light"] if light(i) else " model=" + model["critical"] if hard(i) else ""
     branch = lambda i: " branch=" + branches[i["number"]] if i["number"] in (branches or {}) else ""
     out.append("  start   %s  <- %s" % (", ".join("#%d (%s)%s%s" % (r[1]["number"], lane(r[1]), up(r[1]), branch(r[1])) for r in go) or "nothing", why))
+    for _, issue, *_ in go:
+        n = issue["number"]
+        role = "light" if light(issue) else "critical" if "critical" in labels(issue) else None
+        job("issue", "implementer", n, "Implement issue #%d.%s" % (n, branch(issue)), claim=True, role=role)
     if first:
         return out
+    if publish:
+        job("publish", "publish", 0, "plan/wave")
     out += ["  publish plan/wave  <- %d issue files on dev: %s" % (len(publish), ", ".join(publish))] * bool(publish)
     free = max(0, w - flight - len(go) + sum(r[0] == "RED" for r in go))  # the worker slots left after the starts
     near = [r for r in studies if r[1].get("next") and not r[1].get("measured")]
@@ -565,7 +576,17 @@ def actions(rows, milestone, prof, now, close=None, comments=(), merged=0, restr
     out += ["  study   #%d  <- the planner" % r[1]["number"] for r in studies if r not in nearby]
     out += ["  replan  PR #%d%s  <- Spec conflict: %s model=%s" % (n, "".join(" #%d" % i for i in issues), why, model["deep"])
             for n, issues, why in spec]
+    for r in studies:
+        if r not in nearby:
+            n = r[1]["number"]
+            job("issue", "planner", n, "Study issue #%d. If a measurement is queued, add needs-time before returning." % n, claim=True)
+    for n, issues, why in spec:
+        job("spec", "planner", n, "Replan PR #%d for issues %s. Read its Spec conflict line." % (n, issues))
     if not restructure:
+        for r in rows:
+            if r[1].get("replaced"):
+                n = r[1]["number"]
+                job("issue", "planner", n, "Replan #%d, replaced by closed #%d. Close if done." % (n, r[1]["replaced"]))
         out += ["  replan  #%d  <- replaced by #%d, which is closed: close it if its work is done, else plan it again model=%s" % (
                 r[1]["number"], r[1]["replaced"], model["deep"]) for r in rows if r[1].get("replaced")]
         # (4): up to the start stage; the next stage too, one worker slot left after the starts and its studies per line (5)
@@ -583,35 +604,56 @@ def actions(rows, milestone, prof, now, close=None, comments=(), merged=0, restr
                   if r[0] == "blocked" and "blocked" in labels(r[1]) and not r[1].get("open") and not r[1].get("replaced") and r[1]["number"] != named]
         late = [r for r, _ in lines if not r[1].get("early", True)][spare:]  # the next stage beyond the free slots: no line
         # a line of the next stage takes a free worker: the coordinator claims the issue until the planner run ends (5)
+        for r, line in lines:
+            if not any(r is x for x in late):
+                job("issue", "planner", r[1]["number"], line.strip(), claim=not r[1].get("early", True))
         out += [l + ", claim" * (not r[1].get("early", True)) + " model=" + model["deep"] for r, l in lines if not any(r is x for x in late)]
     said = lambda prefix: any((c.get("body") or "").startswith(prefix) for c in comments)
+    def records(number, names):
+        for name in names:
+            job("record-" + name, "reviewer", number, "Mode record: %s, issue #%d." % (name, number),
+                role="deep", report="Record review: " + name + ":")
+    def sweep(number, target, word):
+        job(word, "sweeper", number, "Issue #%d, target %s, word %s:" % (number, target, word))
     if close:
+        number = close["number"]
         rest = [r for r in rows if r[1]["number"] != close["number"] and (r[1].get("milestone") or {}).get("title") == milestone]
         lacking = [k for k in prof["close"] if not said(PREFIX[k])] if not rest else []  # record reviews: below
         mutants = " mutants" * (prof["stakes"] == "high")
         args = {"dogfood": " model=" + model.get("escalation", model["deep"]), "simplify": " code+drift+tests" + mutants if prof["scale"] == "small" else " code",
                 "tests": mutants, "ci": ""}
+        for k in lacking:
+            if k == "dogfood":
+                job("dogfood", "reviewer", number, "Mode milestone, issue #%d." % number, role="escalation", report="Dogfood:")
+            else:
+                sweep(number, k + args[k], PREFIX[k].rstrip(":"))
         if lacking:
             out.append("  close   %s #%d  <- %s" % (milestone, close["number"], ", ".join(k + args[k] for k in lacking)))
         if record and not rest:
+            records(number, record)
             out.append("  record  %s #%d  <- %s model=%s" % (milestone, close["number"], ", ".join(record), model["deep"]))
         if report and not rest and not lacking and not record:
+            sweep(number, "report", "Close report")
             out.append("  close   %s #%d  <- report" % (milestone, close["number"]))
         if prof["ci_signal"] and not said("CI:") and "ci" not in lacking:
+            sweep(number, "ci", "CI")
             out.append("  ci      #%d  <- %s" % (close["number"], ", ".join(prof["signals"]) or "a flaky train"))
         idle = prof.get("C", 2) > 1 or not [r for r in rows if r[0] == "READY"]
         if (merged >= SWEEP or days >= SWEEP_DAYS and merged) and not lacking and idle:
             done = [c["body"].split()[1].rstrip(":") for c in comments if (c.get("body") or "").startswith("Sweep ")]
             target = TARGETS[(TARGETS.index(done[-1]) + 1) % len(TARGETS)] if done and done[-1] in TARGETS else TARGETS[0]
+            sweep(number, target, "Sweep " + target)
             out.append("  sweep   %s #%d  <- %d PRs merged in %d d since the last sweep or close pass" % (target, close["number"], merged, days))
         passes = [c.get("createdAt") for c in comments if (c.get("body") or "").startswith("Soak:") and c.get("createdAt")]
         hours = (now - stamp(max(passes))).total_seconds() / 3600 if passes else None
         if soak and (hours is None or hours >= SOAK_HOURS):
+            sweep(number, "soak", "Soak")
             out.append("  soak    #%d  <- %s" % (close["number"], "no Soak: comment yet" if hours is None else
                                                  "%d h since the last Soak: comment" % hours))
     shown = {(milestone, m) for l in out if l.startswith("  record  ") for m in l.split("<- ")[1].split(" model=")[0].split(", ")}
     for m, number, names in early:  # the stage that completes a mechanism reviews it, once its Hardening issue is closed
         names = [n for n in names if (m, n) not in shown]
+        records(number, names)
         out += ["  record  %s #%d  <- %s model=%s" % (m, number, ", ".join(names), model["deep"])] * bool(names)
     return out
 
@@ -1153,12 +1195,21 @@ def self_test():
                 assert str(e) == "tools/next: gh api timeline of #323 failed: API rate limit exceeded", "it says so, and no screen: %s" % e
         finally:
             os.environ["PATH"] = path
+    jobs = []
+    actions([("READY", dict(FIXTURE[1], number=99, labels=[{"name":"critical"}]), "", 0, 0)], M1["title"],
+            PROFILE, now, jobs=jobs)
+    assert len(jobs) == 1
+    assert jobs[0]["number"] == 99 and jobs[0]["claim"] and jobs[0]["role"] == "critical", jobs
+    jobs = []
+    actions([], "v0.1", PROFILE, now, close={"number":23}, record=["archive"], soak=True, jobs=jobs)
+    assert [j["agent"] for j in jobs] == ["reviewer", "sweeper", "sweeper", "reviewer", "sweeper"], jobs
     print("self-test ok")
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--repo", help="OWNER/REPO (default: the repository of the current directory)")
     ap.add_argument("--milestone", help="title (default: the first open milestone in stage order)")
+    ap.add_argument("--json", action="store_true", help="machine-readable work for tools/status")
     ap.add_argument("--locks", action="store_true", help="print the lanes and locks that FLIGHT issues hold")
     ap.add_argument("--all", action="store_true", help="list the blocked issues of later milestones too")
     ap.add_argument("--self-test", action="store_true", help="offline test on fixture data")
@@ -1258,11 +1309,19 @@ def main():
     branches = pushed([h[len("refs/heads/"):] for h in heads if h.startswith("refs/heads/")])
     shown = render(rows, titles[0], lanes, train, planned, whole, inversions(issues, train, closed), sum("later" in labels(i) for i in issues),
                    after, opt.all)
-    print("\n".join([shown] + [line] * bool(line) + actions(rows, target, prof, now, close, comments, merged, restructure, days, first,
+    jobs = []
+    lines = actions(rows, target, prof, now, close, comments, merged, restructure, days, first,
                                                             conflicts(prs, trusted), [m for m, s in state(target).items() if s == "due"] if close else [],
                                                             os.path.exists(STAGING), early, branches,
                                                             unpublished(os.path.join(ROOT, "plan", "wave"), {i["title"] for i in issues}, issues + shut),
-                                                            bool(close) and alone(target) and passed(target) and not said(target, REPORT))))
+                                                            bool(close) and alone(target) and passed(target) and not said(target, REPORT), jobs)
+    if opt.json:
+        assigned = [i["number"] for kind, i, tail, *_ in rows if kind == "FLIGHT" and tail.startswith("  <- assigned")
+                    and any(a.get("login") == me for a in i.get("assignees", []))]
+        dry = next((l for l in shown.splitlines() if l.startswith("  dry ")), "")
+        return print(json.dumps(dict(current=titles[0], jobs=jobs, assigned=assigned, dry=dry,
+                                     closing=any(l.startswith("  close ") for l in lines) or first)))
+    print("\n".join([shown] + [line] * bool(line) + lines))
 
 if __name__ == "__main__":
     main()
