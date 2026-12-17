@@ -171,6 +171,9 @@ def main():
     env = dict(os.environ, **profile["worker_env"], BIGBROTR_RUNNER=runner, BIGBROTR_AGENT=args.role)
     definition = ROOT / "tools/roles" / (args.role + ".md")
     prompt = definition.read_text().strip() + "\n\nWrite project output and reports in English."
+    if runner == "codex":
+        prompt += (" Limit the run to %d started items, including individual shell commands. "
+                   "Use git diff, git show or sed -n for protected files. Reserve time for the final report." % agent["max_items"])
     if not agent["delegate"]:
         prompt += " Do not delegate."
     prompt += "\n\nTask brief:\n" + args.brief.strip() + "\n"
@@ -180,7 +183,7 @@ def main():
                runner=runner, role=key, model=model, effort=effort, exit=1)
     log = common() / "agent-usage.jsonl"
     try:
-        code, message = execute(argv, prompt, env, agent["max_turns"], row)
+        code, message = execute(argv, prompt, env, agent["max_items"], row)
         row["exit"] = code
         print(message, file=sys.stderr if code else sys.stdout)
         return code

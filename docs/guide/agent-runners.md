@@ -112,7 +112,7 @@ Edit [tools/project.json](../../tools/project.json) under the owner rules.
 | `runners.NAME.models` | Translate aliases such as `standard` into CLI model names |
 | `roles` | Shared `alias/effort` for each scheduling decision |
 | `runners.NAME.overrides` | Optional per-runner replacement for selected roles |
-| `agents` | Default role, delegation and maximum turns per job |
+| `agents` | Default role, delegation, Claude `max_turns` and Codex `max_items` per job |
 | `worker_env` | Shared Cargo, Rust test and compiler cache settings |
 
 For example, set `"overrides": {"deep": "advanced/high"}` beside

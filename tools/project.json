@@ -51,26 +51,31 @@
     "coordinator": {
       "role": "coordinator",
       "max_turns": 3,
+      "max_items": 3,
       "delegate": false
     },
     "implementer": {
       "role": "workers",
       "max_turns": 150,
+      "max_items": 150,
       "delegate": false
     },
     "planner": {
       "role": "deep",
       "max_turns": 150,
+      "max_items": 150,
       "delegate": true
     },
     "reviewer": {
       "role": "review",
       "max_turns": 60,
+      "max_items": 60,
       "delegate": true
     },
     "sweeper": {
       "role": "sweeper",
       "max_turns": 80,
+      "max_items": 80,
       "delegate": false
     }
   },

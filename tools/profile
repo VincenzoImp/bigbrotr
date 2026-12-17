@@ -207,8 +207,8 @@ def load(root):
             if not isinstance(own["agents"], dict) or set(own["agents"]) != set(ROLE) | {"coordinator"}:
                 raise ValueError("define all worker agents")
             for name, agent in own["agents"].items():
-                if (not isinstance(agent, dict) or set(agent) != {"role", "max_turns", "delegate"} or agent["role"] not in ROLES or
-                        type(agent["max_turns"]) != int or agent["max_turns"] < 1 or type(agent["delegate"]) != bool):
+                if (not isinstance(agent, dict) or set(agent) != {"role", "max_turns", "max_items", "delegate"} or agent["role"] not in ROLES or
+                        type(agent["delegate"]) != bool or any(type(agent[k]) != int or agent[k] < 1 for k in ("max_turns", "max_items"))):
                     raise ValueError("invalid agent " + name)
             env = own["worker_env"]
             if not isinstance(env, dict) or any(not re.fullmatch(r"(?:CARGO_BUILD_JOBS|RUST_TEST_THREADS|RUSTC_WRAPPER|SCCACHE_[A-Z_]+)", k)

@@ -153,7 +153,9 @@ full() {
   engines
   prune || echo "tools/gate: prune of old test databases failed" >&2
   cargo test --workspace --locked
-  python3 tools/profile --check --offline
+  # Validate both sets of defaults regardless of the supervisor's environment.
+  python3 tools/profile --runner claude --check --offline
+  python3 tools/profile --runner codex --check --offline
   # The tools change with no owner step at stakes normal: their self-tests are part of the gate.
   for t in agent dispatch.py profile next status merge-train promote publish-issues tick signs longrun; do
     if [ -f "tools/$t" ]; then python3 "tools/$t" --self-test > /dev/null; fi
