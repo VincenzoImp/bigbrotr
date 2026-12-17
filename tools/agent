@@ -84,7 +84,7 @@ def launch(runner, role, model, effort, agent):
 def result(runner, obj):
     if runner == "claude":
         u = obj.get("usage", {})
-        return (obj.get("result", ""), u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0),
+        return (obj.get("result") or "", u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0),
                 u.get("cache_read_input_tokens", 0), u.get("output_tokens", 0))
     u = obj.get("usage", {})
     cached = u.get("cached_input_tokens", 0)

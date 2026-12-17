@@ -121,7 +121,8 @@ AGENT_FILES = [".claude/settings.json", ".claude/settings.local.json", ".claude/
                 ".claude/rules", ".claude/commands", ".claude/skills", ".mcp.json", ".codex", ".agents", "AGENTS.override.md", "tools/roles", "tools/dispatch.py"]  # agent configuration and instructions
 PROTECTED = {"normal": ["tests/acceptance", *AGENT_FILES, "tools/project.json"],
              "high": ["tests/acceptance", *AGENT_FILES, "tools/project.json", "tools/profile", "tools/gate", "tools/merge-train",
-                      "tools/promote", "tools/tick", "tools/agent", "tools/hooks", ".cargo", "rust-toolchain.toml", ".git/green-trees", ".git/loop.log"]}  # the core;
+                      "tools/promote", "tools/tick", "tools/agent", "tools/hooks", ".cargo", "rust-toolchain.toml", ".git/green-trees", ".git/loop.log",
+                      ".git/loop.run", ".git/loop.runner", ".git/loop.lock", ".git/loop-jobs", ".git/agent-usage.jsonl"]}  # the core;
 # .cargo and rust-toolchain.toml set what every check runs (runner, flags, the toolchain). The other process
 # files (tools/next, status, longrun, publish-issues, signs, .github/ISSUE_TEMPLATE) are under the lock process of ROADMAP.md, and
 # .github/workflows under the lock ci: the run changes them by a reviewed PR. The Edit deny rules of .claude/settings.json are the same
@@ -343,8 +344,10 @@ def profile(root, log=None, now=None, runner=None):
 
 def report(p):
     rows = ["profile  scale %s, budget %s, stakes %s  (tools/project.json)" % (p["scale"], p["budget"], p["stakes"])]
+    if "runners" in p:
+        rows.append("runner   " + p["runner"])
     for param in VALUES:  # a row that sets a model shows the model in force (the models key wins over the matrix)
-        shown = lambda r: p["models"][IN_FORCE[r]] + (" (matrix %s)" % cell(param, r, p[param])) * (p["models"][IN_FORCE[r]] != cell(param, r, p[param])) \
+        shown = lambda r: p["models"][IN_FORCE[r]] + (" (matrix %s)" % cell(param, r, p[param])) * ("runners" not in p and p["models"][IN_FORCE[r]] != cell(param, r, p[param])) \
             if r in IN_FORCE else cell(param, r, p[param])
         rows.append("%-8s %s" % (param, "; ".join("%s: %s" % (r, shown(r)) for r in MATRIX[param])))
     rows.append("models   " + ", ".join("%s %s" % kv for kv in sorted(p["models"].items())) + "; review " + p["review"] + "; close " + ", ".join(p["close"]))

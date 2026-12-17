@@ -332,7 +332,12 @@ def main():
                 job["model"] = prof["models"][job.get("role") or prof["agents"][job["agent"]]["role"]]
         return print(json.dumps(dict(wave, runner=prof["runner"]), indent=2))
     if opt.start is not None or opt.resume:
-        return start(opt.start, opt.runner or (None if opt.resume else os.environ.get("BIGBROTR_RUNNER")))
+        runner = opt.runner or (None if opt.resume else os.environ.get("BIGBROTR_RUNNER"))
+        if opt.start and not runner and Path(ROOT, "tools/project.json").is_file():
+            default = json.loads(subprocess.check_output([os.path.join(ROOT, "tools/profile"), "--json"]))["runner"]
+            if default != "claude":
+                runner = default
+        return start(opt.start, runner)
     if opt.runner:
         ap.error("--runner requires --start, --resume or --dry-run")
     if opt.supervise:

@@ -33,6 +33,7 @@ Nothing here is installable before v0.3, and no stage before v1.0 keeps data. Ea
 | Decisions and their reasons | [`DECISIONS.md`](DECISIONS.md) |
 | Design system and site | [`design/`](design/README.md), published at https://bigbrotr.github.io/bigbrotr/ |
 | Rules for contributors and agents | [`AGENTS.md`](AGENTS.md) |
+| Run a wave with Claude Code or Codex | [Agent runners](docs/guide/agent-runners.md) and [role settings](tools/project.json) |
 
 ## Build
 

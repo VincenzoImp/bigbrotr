@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import tempfile
 import time
@@ -29,8 +30,11 @@ def review(report, job):
     lines = report.strip().splitlines()
     if not lines or not lines[0].startswith(job["report"]):
         return False
+    if job["report"] == "Dogfood:":
+        return bool(re.fullmatch(r"Dogfood: \d+ findings?", lines[0]))
     if job["report"] != "Review:":
-        return True
+        return (lines[0][len(job["report"]):].strip() in ("must-fix", "no must-fix") and len(lines) >= 3
+                and re.fullmatch(r"Head: [a-f0-9]{7,40}", lines[1]) and lines[2].startswith("Paths: "))
     if lines[0] not in ("Review: must-fix", "Review: no must-fix") or len(lines) < 2:
         return False
     head = re.fullmatch(r"Head: ([a-f0-9]{7,40})", lines[1])
@@ -43,7 +47,14 @@ def invoke(wt, job, profile):
         cmd = [str(wt / "tools/agent"), "--runner", profile["runner"], "--task", str(job["number"])]
         if role:
             cmd.extend(["--model-role", role])
-        return subprocess.run(cmd + [agent, brief], cwd=wt, stdout=subprocess.PIPE, text=True)
+        # Stop the whole worker group if it hangs. Keep its checkout on a partial write.
+        with subprocess.Popen(cmd + [agent, brief], cwd=wt, stdout=subprocess.PIPE, text=True, start_new_session=True) as proc:
+            try:
+                text, _ = proc.communicate(timeout=6 * 3600)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                raise RuntimeError("worker timed out")
+            return subprocess.CompletedProcess(cmd, proc.returncode, text)
 
     brief = job["brief"]
     if job.get("fix"):
@@ -65,14 +76,18 @@ def invoke(wt, job, profile):
     return result.stdout.strip()
 
 
-def clean(wt, base):
+def clean(wt, base, repo=ROOT):
     if output("git", "status", "--porcelain", cwd=wt):
         return False
     head = output("git", "rev-parse", "HEAD", cwd=wt)
-    if head != base and not output("git", "branch", "-r", "--contains", head, cwd=wt):
+    if head != base and not output("git", "branch", "-r", "--contains", head, "--list", "origin/*", cwd=wt):
         return False
-    output("git", "worktree", "remove", str(wt), cwd=ROOT)
+    output("git", "worktree", "remove", str(wt), cwd=repo)
     return True
+
+
+class Retained(Exception):
+    """The owner must check a worktree or claim before the next start."""
 
 
 def worker(job, profile, state):
@@ -88,9 +103,14 @@ def worker(job, profile, state):
     wt = Path(tempfile.mkdtemp(prefix=job["agent"] + "-" + number + "-", dir=directory))
     marker = state / wt.name
     marker.write_text(json.dumps(dict(path=str(wt), task=number, base=base, runner=profile["runner"])))
-    output("git", "worktree", "add", "--quiet", "--detach", str(wt), base)
+    try:
+        output("git", "worktree", "add", "--quiet", "--detach", str(wt), base)
+    except Exception as error:
+        raise Retained("worktree setup failed, inspect " + str(marker)) from error
     claimed = False
     try:
+        if "head" in job and output("gh", "pr", "view", number, "--json", "headRefOid", "--jq", ".headRefOid") != job["head"]:
+            return
         if job.get("claim"):
             output("gh", "issue", "edit", number, "--add-assignee", "@me")
             claimed = True
@@ -103,11 +123,14 @@ def worker(job, profile, state):
                 return  # the next turn reviews the new head
             output("gh", kind, "comment", number, "--body-file", "-", body=report)
     finally:
-        if not clean(wt, base):
-            raise RuntimeError("local changes retained in " + str(wt))
-        if claimed:
-            output("gh", "issue", "edit", number, "--remove-assignee", "@me")
-        marker.unlink()
+        try:
+            if not clean(wt, base):
+                raise Retained("local changes retained in " + str(wt))
+            if claimed:
+                output("gh", "issue", "edit", number, "--remove-assignee", "@me")
+            marker.unlink()
+        except (OSError, subprocess.SubprocessError) as error:
+            raise Retained("inspect worktree and claim " + str(marker)) from error
 
 
 def pending(jobs, active, slots):
@@ -140,6 +163,10 @@ def supervise(directory, runner, log, stop, poll=5, interval=120):
     train, first, due = None, True, 0
     start = time.monotonic()
     turns = 0
+    policy = ["AGENTS.md", "docs/LOOP.md", ".claude", ".codex", "tools/roles", "tools/project.json",
+              "tools/tick", "tools/dispatch.py", "tools/agent", "tools/profile"]
+    original = output("git", "rev-parse", "HEAD")
+    reload_policy = False
     with ThreadPoolExecutor(max_workers=1 + json.loads(output("tools/profile", "--json"))["C"]) as pool:
         while True:
             for key, future in list(active.items()):
@@ -152,7 +179,7 @@ def supervise(directory, runner, log, stop, poll=5, interval=120):
                     except Exception as error:
                         log("failed %s: %s" % (key, error))
                         failures[key] = failures.get(key, 0) + 1
-                        if failures[key] >= 3 or isinstance(error, RuntimeError) and "retained" in str(error):
+                        if failures[key] >= 3 or isinstance(error, Retained):
                             stop("worker " + key + " failed: " + str(error))
             if train and train.poll() is not None:
                 if train.returncode in (3, 4):
@@ -161,9 +188,10 @@ def supervise(directory, runner, log, stop, poll=5, interval=120):
                 if failures["train"] >= 3:
                     stop("train failed three times")
                 train = None
+                reload_policy = bool(output("git", "diff", "--name-only", original, "HEAD", "--", *policy))
             now = time.monotonic()
             stopped = (directory / "loop.stop").exists()
-            if stopped or (directory / "loop.restart").exists() or turns >= 100 or now - start >= 6 * 3600:
+            if stopped or reload_policy or (directory / "loop.restart").exists() or turns >= 100 or now - start >= 6 * 3600:
                 if not active and not train:
                     return not stopped
             elif now >= due:
@@ -205,10 +233,30 @@ def self_test():
     assert not review(report, dict(j, plan=True)) and review(report + "\nMode: plan", dict(j, plan=True))
     a = dict(key="issue-1", agent="implementer")
     b = dict(key="pr-3", agent="reviewer")
+    assert not review("Record review: x: no must-fix", dict(report="Record review: x:"))
+    assert review("Record review: x: no must-fix\nHead: aaaaaaaa\nPaths: x", dict(report="Record review: x:"))
     assert list(pending([], {}, 2)) == []
     assert list(pending([a, a, b], {}, 2)) == [a, b]
     assert list(pending([a, b], {"issue-1", "issue-2"}, 2)) == [b]
     assert list(pending([a, b], {"issue-1"}, 1)) == []
+    with tempfile.TemporaryDirectory() as tmp:
+        repo, wt = Path(tmp) / "repo", Path(tmp) / "worker"
+        output("git", "init", "-q", str(repo))
+        def commit():
+            output("git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                   "-c", "commit.gpgsign=false", "commit", "-qm", "test", "--allow-empty", cwd=wt if wt.exists() else repo)
+        commit()
+        base = output("git", "rev-parse", "HEAD", cwd=repo)
+        output("git", "worktree", "add", "-q", "--detach", str(wt), base, cwd=repo)
+        (wt / "local").write_text("unfinished")
+        assert not clean(wt, base, repo) and (wt / "local").read_text() == "unfinished"
+        (wt / "local").unlink()
+        commit()
+        assert not clean(wt, base, repo), "unpublished commit"
+        output("git", "init", "--bare", "-q", str(Path(tmp) / "origin"))
+        output("git", "remote", "add", "origin", str(Path(tmp) / "origin"), cwd=repo)
+        output("git", "push", "-q", "origin", "HEAD:refs/heads/test", cwd=wt)
+        assert clean(wt, base, repo) and not wt.exists()
     print("self-test ok")
 
 
