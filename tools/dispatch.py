@@ -39,7 +39,22 @@ def review(report, job):
         return False
     head = re.fullmatch(r"Head: ([a-f0-9]{7,40})", lines[1])
     plan = len(lines) > 2 and lines[2] == "Mode: plan"
-    return bool(head and job["head"].startswith(head[1]) and job["plan"] == plan)
+    if not head or not job["head"].startswith(head[1]) or job["plan"] != plan:
+        return False
+    body = "\n".join(lines[3 if plan else 2:])
+    sections = re.split(r"(?im)^[#* \-]*(Acceptance|Not checked)\b[:* \-]*", body)
+    return (len(sections) == 5 and sections[1].lower() == "acceptance" and sections[3].lower() == "not checked"
+            and bool(sections[2].strip() and sections[4].strip()))
+
+
+def current(job):
+    return "head" not in job or output("gh", "pr", "view", str(job["number"]), "--json", "headRefOid,state",
+                                      "--jq", 'select(.state == "OPEN") | .headRefOid') == job["head"]
+
+
+def retry_role(models, role):
+    name = models[role].split("/")[0]
+    return next((key for key in ("escalation", "review", "workers") if models[key].split("/")[0] != name), None)
 
 
 def invoke(wt, job, profile):
@@ -65,22 +80,41 @@ def invoke(wt, job, profile):
                 break
         else:
             raise RuntimeError("coordinator and fallback failed")
+        if not current(job):
+            return ""
+        brief += ("\nScheduled head: " + job["head"] +
+                  ". Check out this exact commit detached. If the PR head changed, stop without editing or pushing.")
     result = call(job["agent"], brief, job.get("role"))
     if result.returncode == 75:
+        if not current(job):
+            return ""
         role = job.get("role") or profile["agents"][job["agent"]]["role"]
-        advanced = profile["models"]["escalation"].split("/")[0]
-        retry = "review" if profile["models"][role].split("/")[0] == advanced else "workers"
-        result = call(job["agent"], brief, retry)
+        retry = retry_role(profile["models"], role)
+        if retry:
+            result = call(job["agent"], brief, retry)
     if result.returncode:
         raise RuntimeError("agent failed")
     return result.stdout.strip()
 
 
-def clean(wt, base, repo=ROOT):
+def published(wt, base=None):
     if output("git", "status", "--porcelain", cwd=wt):
         return False
     head = output("git", "rev-parse", "HEAD", cwd=wt)
     if head != base and not output("git", "branch", "-r", "--contains", head, "--list", "origin/*", cwd=wt):
+        return False
+    return True
+
+
+def unfinished(repo):
+    for wt in (repo / ".claude/worktrees").glob("*"):
+        if (wt / ".git").exists() and not published(wt):
+            return wt
+    return None
+
+
+def clean(wt, base, repo=ROOT):
+    if not published(wt, base):
         return False
     output("git", "worktree", "remove", str(wt), cwd=repo)
     return True
@@ -109,17 +143,18 @@ def worker(job, profile, state):
         raise Retained("worktree setup failed, inspect " + str(marker)) from error
     claimed = False
     try:
-        if "head" in job and output("gh", "pr", "view", number, "--json", "headRefOid", "--jq", ".headRefOid") != job["head"]:
+        if not current(job):
             return
         if job.get("claim"):
-            output("gh", "issue", "edit", number, "--add-assignee", "@me")
+            # A timeout can follow a successful write. Compensate even on an ambiguous response.
             claimed = True
+            output("gh", "issue", "edit", number, "--add-assignee", "@me")
         report = invoke(wt, job, profile)
         if job.get("report"):
             if not review(report, job):
                 raise RuntimeError("invalid review or wrong head")
             kind = "pr" if "head" in job else "issue"
-            if kind == "pr" and output("gh", "pr", "view", number, "--json", "headRefOid", "--jq", ".headRefOid") != job["head"]:
+            if not current(job):
                 return  # the next turn reviews the new head
             output("gh", kind, "comment", number, "--body-file", "-", body=report)
     finally:
@@ -159,6 +194,9 @@ def supervise(directory, runner, log, stop, poll=5, interval=120):
     state.mkdir(mode=0o700, exist_ok=True)
     if any(state.iterdir()):
         raise RuntimeError("inspect retained worktrees in " + str(state))
+    previous = unfinished(ROOT)
+    if previous:
+        raise Retained("inspect the native Claude worktree before releasing claims: " + str(previous))
     active, failures = {}, {}
     train, first, due = None, True, 0
     start = time.monotonic()
@@ -227,10 +265,18 @@ def supervise(directory, runner, log, stop, poll=5, interval=120):
 
 
 def self_test():
+    models = dict(review="standard/high", workers="standard/medium", escalation="advanced/high")
+    assert retry_role(models, "workers") == "escalation"
+    assert retry_role(models, "escalation") == "review"
+    assert retry_role(dict(models, escalation="standard/high"), "workers") is None
     j = dict(report="Review:", head="a" * 40, plan=False)
     report = "Review: no must-fix\nHead: aaaaaaaa"
-    assert review(report, j) and not review(report.replace("aaaa", "bbbb"), j)
-    assert not review(report, dict(j, plan=True)) and review(report + "\nMode: plan", dict(j, plan=True))
+    body = "\nAcceptance: met by tests\nNot checked: staging"
+    assert not review(report, j) and not review(report + "\nMode: plan", dict(j, plan=True))
+    assert not review(report + "\nAcceptance:\nNot checked: nothing", j)
+    assert review(report + body, j) and not review(report.replace("aaaa", "bbbb") + body, j)
+    assert not review(report + body, dict(j, plan=True))
+    assert review(report + "\nMode: plan" + body, dict(j, plan=True))
     a = dict(key="issue-1", agent="implementer")
     b = dict(key="pr-3", agent="reviewer")
     assert not review("Record review: x: no must-fix", dict(report="Record review: x:"))
@@ -240,7 +286,8 @@ def self_test():
     assert list(pending([a, b], {"issue-1", "issue-2"}, 2)) == [b]
     assert list(pending([a, b], {"issue-1"}, 1)) == []
     with tempfile.TemporaryDirectory() as tmp:
-        repo, wt = Path(tmp) / "repo", Path(tmp) / "worker"
+        repo = Path(tmp) / "repo"
+        wt = repo / ".claude/worktrees/test"
         output("git", "init", "-q", str(repo))
         def commit():
             output("git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
@@ -249,14 +296,15 @@ def self_test():
         base = output("git", "rev-parse", "HEAD", cwd=repo)
         output("git", "worktree", "add", "-q", "--detach", str(wt), base, cwd=repo)
         (wt / "local").write_text("unfinished")
+        assert unfinished(repo) == wt
         assert not clean(wt, base, repo) and (wt / "local").read_text() == "unfinished"
         (wt / "local").unlink()
         commit()
-        assert not clean(wt, base, repo), "unpublished commit"
+        assert unfinished(repo) == wt and not clean(wt, base, repo), "unpublished commit"
         output("git", "init", "--bare", "-q", str(Path(tmp) / "origin"))
         output("git", "remote", "add", "origin", str(Path(tmp) / "origin"), cwd=repo)
         output("git", "push", "-q", "origin", "HEAD:refs/heads/test", cwd=wt)
-        assert clean(wt, base, repo) and not wt.exists()
+        assert unfinished(repo) is None and clean(wt, base, repo) and not wt.exists()
     print("self-test ok")
 
 

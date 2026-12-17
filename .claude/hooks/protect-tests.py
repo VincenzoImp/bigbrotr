@@ -439,6 +439,11 @@ def self_test():
         assert denied("echo x > " + base + "/test") and denied("touch '" + base + "/test'")
         assert on_path(base) and patch_denied("*** Delete File: " + base + "/test")
     assert not denied("cat /work/archive/example") and not denied("touch tests/data/example")
+    assert role_denied("coordinator", "Bash", "gh issue edit 1 --add-assignee @me")
+    assert role_denied("coordinator", "apply_patch", "") and role_denied("reviewer", "apply_patch", "")
+    assert role_denied("reviewer", "Bash", "gh pr comment 1 --body-file -")
+    assert not role_denied("reviewer", "Bash", "gh pr diff 1")
+    assert not role_denied("implementer", "Bash", "git commit -m x")
     assert patch_denied("*** Update File: .codex/hooks.json")
     assert patch_denied("*** Update File: README.md\n*** Move to: tools/../tools/agent")
     assert patch_denied("*** Add File: /work/archive/example")
@@ -459,6 +464,15 @@ def patch_denied(patch):
     return False
 
 
+def role_denied(role, tool, command):
+    if role == "coordinator":
+        return True
+    if role != "reviewer":
+        return False
+    return tool in ("Edit", "Write", "apply_patch") or bool(re.search(
+        r"\b(?:git\s+(?:commit|push)|gh\s+(?:pr|issue)\s+(?:comment|edit|merge|close|create|review))\b", command))
+
+
 def main():
     event = json.load(sys.stdin)
     tool, given = event.get("tool_name"), event.get("tool_input") or {}
@@ -468,9 +482,7 @@ def main():
         blocked = patch_denied(given.get("command", ""))
     else:
         blocked = on_path(given.get("file_path", ""))
-    if os.environ.get("BIGBROTR_AGENT") == "reviewer":
-        blocked = blocked or tool in ("Edit", "Write", "apply_patch") or bool(re.search(
-            r"\b(?:git\s+(?:commit|push)|gh\s+(?:pr|issue)\s+(?:comment|edit|merge|close|create|review))\b", given.get("command", "")))
+    blocked = blocked or role_denied(os.environ.get("BIGBROTR_AGENT"), tool, given.get("command", ""))
     if blocked:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": REASON}}))
 

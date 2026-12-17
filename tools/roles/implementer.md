@@ -50,7 +50,9 @@ chooses your model. Every push gets a review of its diff.
 1. Read the issue and the diff: `gh pr view <N> --json closingIssuesReferences,headRefName`,
    `gh issue view <issue>`, `gh pr diff <N>`. Read the PR comments only for
    the log of the merge train and the "Review:" comment.
-2. `gh pr checkout <N> --detach`: another worktree can hold the branch.
+2. With a scheduled head, fetch the PR and check out that SHA detached.
+   Verify the PR still has that head before editing and before pushing.
+   Otherwise use `gh pr checkout <N> --detach`.
 3. Conflict: `git fetch origin && git merge origin/dev`, resolve, keep the
    intent of both sides. This is the only case where `dev` is merged in.
 4. Red gate or must-fix: the change that fixes the cause, complete. For a

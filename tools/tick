@@ -139,8 +139,16 @@ def trusted(path, config=None):
     path = os.path.realpath(path)
     return any(v.get("hasTrustDialogAccepted") and (path == k or path.startswith(k.rstrip("/") + "/")) for k, v in projects.items())
 
-def exclusive():
-    lock = open(at("loop.lock"), "a")
+def exclusive(inherited=None):
+    path = at("loop.lock")
+    if inherited is None:
+        lock = open(path, "a")
+    else:
+        fd = int(inherited)
+        if not os.path.samestat(os.stat(path), os.fstat(fd)):
+            sys.exit("tools/tick: wrong supervisor lock")
+        os.set_inheritable(fd, False)
+        lock = os.fdopen(fd, "a")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -192,7 +200,7 @@ def start(milestones, runner=None):
           (" ".join(stages), runner or "native Claude loop"))
 
 
-def portable(runner):
+def portable(runner, lock):
     import dispatch
     directory = Path(at("loop.run")).parent
     os.chdir(ROOT)
@@ -216,6 +224,9 @@ def portable(runner):
         log("supervisor end: " + runner)
     if again:
         (directory / "loop.restart").unlink(missing_ok=True)
+        # Keep the same open file description locked through exec, even before Python starts.
+        os.set_inheritable(lock.fileno(), True)
+        os.environ["TICK_LOCK_FD"] = str(lock.fileno())
         os.execv(sys.executable, [sys.executable, ME, "--supervise"])
 
 
@@ -345,10 +356,10 @@ def main():
             ap.error("no run saved, use --start first")
         global TESTING
         TESTING = opt.test_timing
-        with exclusive():
+        with exclusive(os.environ.pop("TICK_LOCK_FD", None)) as lock:
             runner = saved()
             if runner:
-                return portable(runner)
+                return portable(runner, lock)
             os.environ["BIGBROTR_RUNNER"] = "claude"
             return supervise(*((0.1, 0, 2, 1) if opt.test_timing else ()))
     if opt.restart:

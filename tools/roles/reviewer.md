@@ -46,6 +46,9 @@ First line `Review: no must-fix` or `Review: must-fix`; second line
 on its head the PR merges and its issues are published: no owner reads it.
 A must-fix goes to the planner.
 
+For pr and plan modes include two nonempty sections, in order, with
+the exact headings `Acceptance:` and `Not checked:`. Write in English.
+
 **Mode milestone** (the number of the "Close" issue): build the artefact as
 `ROADMAP.md` names it, install it in a scratch directory, and use each
 capability of the milestone through the user's entry point. Then read

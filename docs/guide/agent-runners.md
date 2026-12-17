@@ -78,6 +78,8 @@ commit stops the run. Inspect `git worktree list` and the corresponding
 record under `$(git rev-parse --git-common-dir)/loop-jobs/`. Each record
 names the worktree, base, runner and task number.
 
+A native Claude worktree under `.claude/worktrees` with local changes or
+an unpublished head also blocks shared scheduling before claims are released.
 After a crash, check that the old process has ended. Inspect the worktree,
 preserve the changes on the issue branch and check the PR and assignee.
 Remove only the resolved job record after recovery. Resume the run.
@@ -96,7 +98,7 @@ PR, as in the native loop. A pushed issue branch appears in the next brief.
   whether a review counts. A changed head gets a fresh review.
 * For a fix, a short coordinator call turns the status record into a brief.
   Two failures select the same runner's coordinator fallback once. A worker
-  usage limit gets one retry with the review or worker model. The runner
+  usage limit gets one retry on a different model when available. The runner
   stays fixed. The supervisor stops after three consecutive failed turns
   for a job or tool, or a train exit of 3 or 4.
 * A stop drains work. A restart reloads the code after the drain. A changed
