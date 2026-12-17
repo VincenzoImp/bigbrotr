@@ -1,0 +1,14 @@
+default_permissions = "bigbrotr-worker"
+
+[permissions.bigbrotr-worker]
+extends = ":workspace"
+
+[permissions.bigbrotr-worker.filesystem.":workspace_roots"]
+".git" = "write"
+".git/config" = "read"
+".git/hooks" = "read"
+".git/loop.log" = "read"
+".git/green-trees" = "read"
+
+[permissions.bigbrotr-worker.network]
+enabled = true

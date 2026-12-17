@@ -6,7 +6,13 @@ reasoning effort. `tools/project.json` holds the models by role. Its
 profile. The Codex worker reads the body of the same role definition used
 by Claude Code. `tools/profile --runner codex` shows the selected models.
 
-Start the next worker from its own worktree. Give it the same issue number,
+Start a Claude worker in its own worktree. Start a Codex writer in its own
+clone of the same repository and check out the issue branch. The Codex
+permission profile allows Git writes in that clone. A linked worktree's
+index can live outside the workspace. Keep Git configuration and hooks
+read-only in the Codex permission profile.
+
+Give the next worker the same issue number,
 or the PR number and the last review or gate failure. Push the current
 branch and leave the reason for the handoff in the issue or PR before
 switching. Both runners read the same Git and GitHub state. The new runner
@@ -17,7 +23,8 @@ tools/agent --runner claude implementer "Implement issue #42."
 tools/agent --runner codex --model-role escalation implementer "Fix PR #73 after review round 2."
 ```
 
-For Codex, trust the project and review its `.codex/hooks.json` hook with
+For Codex, trust the clone, check that its active permission profile is
+`bigbrotr-worker`, and review its `.codex/hooks.json` hook with
 `/hooks` before starting a worker. Test a read of a protected file and the
 denial of an edit in a disposable worktree. Keep the runner's file and
 repository permissions in place. The hook applies the project checks to

@@ -14,8 +14,7 @@ ROLES = {"implementer": "workers", "planner": "deep", "reviewer": "review", "swe
 def launch(runner, role, model, effort):
     if runner == "claude":
         return ["claude", "--print", "--agent", role, "--model", model, "--effort", effort, "--permission-prompts", "none"]
-    return ["codex", "exec", "--sandbox", "workspace-write", "-c", 'approval_policy="never"',
-            "-c", "sandbox_workspace_write.network_access=true",
+    return ["codex", "exec", "-c", 'approval_policy="never"',
             "--model", model, "-c", "model_reasoning_effort=" + json.dumps(effort), "-"]
 
 
@@ -28,6 +27,9 @@ def main():
     args = parser.parse_args()
     if args.runner not in ("claude", "codex"):
         parser.error("unsupported runner: " + args.runner)
+
+    if args.runner == "codex" and args.role != "reviewer" and (ROOT / ".git").is_file():
+        parser.error("Codex writers need a separate clone. Check out the issue branch there.")
 
     env = dict(os.environ, BIGBROTR_RUNNER=args.runner)
     profile = json.loads(subprocess.check_output([ROOT / "tools/profile", "--json"], cwd=ROOT, env=env))
