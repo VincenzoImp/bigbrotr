@@ -155,7 +155,7 @@ full() {
   cargo test --workspace --locked
   python3 tools/profile --check --offline
   # The tools change with no owner step at stakes normal: their self-tests are part of the gate.
-  for t in profile next status merge-train promote publish-issues tick signs longrun; do
+  for t in agent dispatch.py profile next status merge-train promote publish-issues tick signs longrun; do
     if [ -f "tools/$t" ]; then python3 "tools/$t" --self-test > /dev/null; fi
   done
   sh tools/gate self-test > /dev/null

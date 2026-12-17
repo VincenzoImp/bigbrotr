@@ -1,0 +1,216 @@
+"""One supervisor for both runners. The wave owns scheduling and the train owns merges."""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def output(*argv, cwd=ROOT, body=None):
+    return subprocess.check_output(argv, cwd=cwd, input=body, text=True, timeout=300).strip()
+
+
+def repository():
+    target = output("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner")
+    for args in ([], ["--push"]):
+        url = output("git", "remote", "get-url", *args, "origin")
+        if not re.fullmatch(r"(?:https://github.com/|git@github.com:|ssh://git@github.com/)" + re.escape(target) + r"(?:\.git)?", url, re.I):
+            raise RuntimeError("origin and gh must target the same GitHub repository")
+    return target
+
+
+def review(report, job):
+    lines = report.strip().splitlines()
+    if not lines or not lines[0].startswith(job["report"]):
+        return False
+    if job["report"] != "Review:":
+        return True
+    if lines[0] not in ("Review: must-fix", "Review: no must-fix") or len(lines) < 2:
+        return False
+    head = re.fullmatch(r"Head: ([a-f0-9]{7,40})", lines[1])
+    plan = len(lines) > 2 and lines[2] == "Mode: plan"
+    return bool(head and job["head"].startswith(head[1]) and job["plan"] == plan)
+
+
+def invoke(wt, job, profile):
+    def call(agent, brief, role=None):
+        cmd = [str(wt / "tools/agent"), "--runner", profile["runner"], "--task", str(job["number"])]
+        if role:
+            cmd.extend(["--model-role", role])
+        return subprocess.run(cmd + [agent, brief], cwd=wt, stdout=subprocess.PIPE, text=True)
+
+    brief = job["brief"]
+    if job.get("fix"):
+        for role in ("coordinator", "coordinator", "coordinator_fallback"):
+            reply = call("coordinator", brief, role)
+            if reply.returncode == 0:
+                brief += "\n" + reply.stdout.strip()
+                break
+        else:
+            raise RuntimeError("coordinator and fallback failed")
+    result = call(job["agent"], brief, job.get("role"))
+    if result.returncode == 75:
+        role = job.get("role") or profile["agents"][job["agent"]]["role"]
+        advanced = profile["models"]["escalation"].split("/")[0]
+        retry = "review" if profile["models"][role].split("/")[0] == advanced else "workers"
+        result = call(job["agent"], brief, retry)
+    if result.returncode:
+        raise RuntimeError("agent failed")
+    return result.stdout.strip()
+
+
+def clean(wt, base):
+    if output("git", "status", "--porcelain", cwd=wt):
+        return False
+    head = output("git", "rev-parse", "HEAD", cwd=wt)
+    if head != base and not output("git", "branch", "-r", "--contains", head, cwd=wt):
+        return False
+    output("git", "worktree", "remove", str(wt), cwd=ROOT)
+    return True
+
+
+def worker(job, profile, state):
+    number = str(job["number"])
+    if job["agent"] == "publish":
+        p = subprocess.run(["tools/publish-issues", "plan/wave"], cwd=ROOT, stderr=subprocess.PIPE, text=True)
+        if p.returncode and "open_issues of tools/profile" not in p.stderr:
+            raise RuntimeError("publication failed")
+        return
+    base = output("git", "rev-parse", "HEAD")
+    directory = ROOT.parent / ("." + ROOT.name + "-workers")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    wt = Path(tempfile.mkdtemp(prefix=job["agent"] + "-" + number + "-", dir=directory))
+    marker = state / wt.name
+    marker.write_text(json.dumps(dict(path=str(wt), task=number, base=base, runner=profile["runner"])))
+    output("git", "worktree", "add", "--quiet", "--detach", str(wt), base)
+    claimed = False
+    try:
+        if job.get("claim"):
+            output("gh", "issue", "edit", number, "--add-assignee", "@me")
+            claimed = True
+        report = invoke(wt, job, profile)
+        if job.get("report"):
+            if not review(report, job):
+                raise RuntimeError("invalid review or wrong head")
+            kind = "pr" if "head" in job else "issue"
+            if kind == "pr" and output("gh", "pr", "view", number, "--json", "headRefOid", "--jq", ".headRefOid") != job["head"]:
+                return  # the next turn reviews the new head
+            output("gh", kind, "comment", number, "--body-file", "-", body=report)
+    finally:
+        if not clean(wt, base):
+            raise RuntimeError("local changes retained in " + str(wt))
+        if claimed:
+            output("gh", "issue", "edit", number, "--remove-assignee", "@me")
+        marker.unlink()
+
+
+def pending(jobs, active, slots):
+    """Deduplicate per entity. A bounded review slot stays available beside long builds."""
+    keys = set(active)
+    for job in jobs:
+        key = job["key"]
+        limit = slots + int(slots > 1 and job["agent"] == "reviewer")
+        if key not in keys and len(keys) < limit:
+            keys.add(key)
+            yield job
+
+
+def snapshot():
+    return json.loads(output("tools/status", "--json"))
+
+
+def supervise(directory, runner, log, stop, poll=5, interval=120):
+    os.environ["BIGBROTR_RUNNER"] = runner
+    os.environ["GH_REPO"] = repository()
+    if output("git", "branch", "--show-current") != "dev" or output("git", "status", "--porcelain"):
+        raise RuntimeError("use a clean dev checkout")
+    output("tools/agent", "--runner", runner, "--check")
+    run = (directory / "loop.run").read_text().split()
+    state = directory / "loop-jobs"
+    state.mkdir(mode=0o700, exist_ok=True)
+    if any(state.iterdir()):
+        raise RuntimeError("inspect retained worktrees in " + str(state))
+    active, failures = {}, {}
+    train, first, due = None, True, 0
+    start = time.monotonic()
+    turns = 0
+    with ThreadPoolExecutor(max_workers=1 + json.loads(output("tools/profile", "--json"))["C"]) as pool:
+        while True:
+            for key, future in list(active.items()):
+                if future.done():
+                    del active[key]
+                    try:
+                        future.result()
+                        log("done " + key)
+                        failures.pop(key, None)
+                    except Exception as error:
+                        log("failed %s: %s" % (key, error))
+                        failures[key] = failures.get(key, 0) + 1
+                        if failures[key] >= 3 or isinstance(error, RuntimeError) and "retained" in str(error):
+                            stop("worker " + key + " failed: " + str(error))
+            if train and train.poll() is not None:
+                if train.returncode in (3, 4):
+                    stop("train exit %d" % train.returncode)
+                failures["train"] = failures.get("train", 0) + 1 if train.returncode else 0
+                if failures["train"] >= 3:
+                    stop("train failed three times")
+                train = None
+            now = time.monotonic()
+            stopped = (directory / "loop.stop").exists()
+            if stopped or (directory / "loop.restart").exists() or turns >= 100 or now - start >= 6 * 3600:
+                if not active and not train:
+                    return not stopped
+            elif now >= due:
+                due = now + interval
+                try:
+                    wave = snapshot()
+                    profile = json.loads(output("tools/profile", "--json"))
+                    failures["status"] = 0
+                except (subprocess.SubprocessError, ValueError) as error:
+                    failures["status"] = failures.get("status", 0) + 1
+                    log("status failed: %s" % error)
+                    if failures["status"] >= 3:
+                        stop("status failed three times")
+                    continue
+                if wave["current"].split()[0] not in run:
+                    stop("run complete: current milestone " + wave["current"])
+                    continue
+                if (directory / "loop.stop").exists() or (directory / "loop.restart").exists():
+                    continue
+                if first:
+                    for n in wave["assigned"]:
+                        output("gh", "issue", "edit", str(n), "--remove-assignee", "@me")
+                    first = False
+                if not train:
+                    train = subprocess.Popen(["tools/merge-train"], cwd=ROOT)
+                jobs = list(pending(wave["jobs"], active, profile["C"]))
+                turns += bool(jobs)
+                for job in jobs:
+                    key = job["key"]
+                    log("start %s %s %s" % (runner, job["agent"], key))
+                    active[key] = pool.submit(worker, job, profile, state)
+            time.sleep(poll)
+
+
+def self_test():
+    j = dict(report="Review:", head="a" * 40, plan=False)
+    report = "Review: no must-fix\nHead: aaaaaaaa"
+    assert review(report, j) and not review(report.replace("aaaa", "bbbb"), j)
+    assert not review(report, dict(j, plan=True)) and review(report + "\nMode: plan", dict(j, plan=True))
+    a = dict(key="issue-1", agent="implementer")
+    b = dict(key="pr-3", agent="reviewer")
+    assert list(pending([], {}, 2)) == []
+    assert list(pending([a, a, b], {}, 2)) == [a, b]
+    assert list(pending([a, b], {"issue-1", "issue-2"}, 2)) == [b]
+    assert list(pending([a, b], {"issue-1"}, 1)) == []
+    print("self-test ok")
+
+
+if __name__ == "__main__":
+    self_test()

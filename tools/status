@@ -70,6 +70,37 @@ def conflicts(log):
             out[lane] = out.get(lane, 0) + 1
     return out
 
+def pr_role(p):
+    plan = p.get("plan", False)
+    return (p.get("escalate") if p["step"] == "fix" and p.get("escalate") else "deep" if p["step"] in ("review", "fix") and plan else
+                "critical" if p["step"] in ("fix", "review") and p.get("critical") and not plan else "")
+
+def planning(wave, closing, run, prs):
+    dry = re.search(r"^  dry +(.*?)  <- .*: (\S+)$", wave, re.M)
+    if dry and dry.group(2) != "none" and (not run or dry.group(2) in run) and not closing and not any(p["title"].startswith("Plan ") for p in prs):
+        return "plan   %s: %s" % (dry.group(2), dry.group(1))
+    return ""
+
+def work(wave, prs, run):
+    jobs = []
+    for p in prs:
+        if p["step"] not in ("review", "fix"):
+            continue
+        n = p["number"]
+        job = dict(key="pr-%d" % n, number=n, role=pr_role(p), head=p["head"], plan=p.get("plan", False))
+        if p["step"] == "review":
+            mode = "plan" if job["plan"] else "pr"
+            job.update(agent="reviewer", brief="Mode %s, PR #%d." % (mode, n), report="Review:")
+        else:
+            job.update(agent="planner" if job["plan"] else "implementer",
+                       brief="Fix PR #%d, round %d, reason %s." % (n, p["round"], p["reason"]), fix=True)
+        jobs.append(job)
+    jobs.extend(wave["jobs"])
+    plan = planning(wave["dry"], wave["closing"], run, prs)
+    if plan:
+        jobs.append(dict(key="plan", agent="planner", number=0, brief=plan))
+    return dict(current=wave["current"], assigned=wave["assigned"], jobs=jobs)
+
 def screen(head, runs, verified, prs, loop, hooks, run, wave, prof=None, milestones=(), today=None, now=None, log=""):
     """The screen as a list of lines, from data that main() reads or the self-test gives. verified: (commit, ahead) or None;
     prof: the JSON of tools/profile; milestones: every milestone, open or closed, from the GitHub API; now: the time
@@ -95,8 +126,7 @@ def screen(head, runs, verified, prs, loop, hooks, run, wave, prof=None, milesto
         closes = ", ".join("#%d" % n for n in p["closes"]) or "no issue"
         why = " (%s%s)" % (p.get("reason"), ", round %d" % p["round"] if p["step"] == "fix" and p.get("round") else "") if p.get("reason") else ""
         plan = p.get("plan", False)  # tools/merge-train: a "Plan " title and only files of lock plan
-        role = (p.get("escalate") if p["step"] == "fix" and p.get("escalate") else "deep" if p["step"] in ("review", "fix") and plan else
-                "critical" if p["step"] in ("fix", "review") and p.get("critical") and not plan else "")
+        role = pr_role(p)
         up = models.get(role) if role else None
         who = {"review": " mode=" + ("plan" if plan else "pr"), "fix": " agent=" + ("planner" if plan else "implementer")}.get(p["step"], "")
         lines.append("PR     #%-4d %-6s gate %-8s closes %s: %s%s%s%s" % (p["number"], p["step"], p["gate"], closes, p["title"], why, who,
@@ -110,10 +140,9 @@ def screen(head, runs, verified, prs, loop, hooks, run, wave, prof=None, milesto
     if drops:
         lines.append("lanes  conflict drops in the last 10 merges: " + ", ".join(
             "%s %d%s" % (k, v, " (over 2: lane_cap 1)" * (v > 2)) for k, v in sorted(drops.items(), key=lambda kv: (-kv[1], kv[0]))))
-    dry = re.search(r"^  dry +(.*?)  <- .*: (\S+)$", wave, re.M)
-    closing = re.search(r"^  close |^  fixes   first", wave, re.M)
-    if dry and dry.group(2) != "none" and (not run or dry.group(2) in run) and not closing and not any(p["title"].startswith("Plan ") for p in prs):
-        lines.append("plan   %s: %s" % (dry.group(2), dry.group(1)))
+    plan = planning(wave, re.search(r"^  close |^  fixes   first", wave, re.M), run, prs)
+    if plan:
+        lines.append(plan)
     return lines + wave.splitlines()
 
 def cadence(runs, nightly, longrun, wave, prof, hosted=True, staging=False):
@@ -224,10 +253,15 @@ def self_test():
         mark = os.path.join(tmp, "loop.beat")
         beat(mark); os.utime(mark, (0, 0)); beat(mark)
         assert time.time() - os.path.getmtime(mark) < 60, "the beat is now"
+    wave = dict(current="v0.1", jobs=[], assigned=[], closing=False, dry="")
+    assert work(wave, [], [])["jobs"] == []
+    jobs = work(wave, [dict(p, head="abcde") for p in prs], [])["jobs"]
+    assert jobs[0]["report"] == "Review:" and jobs[1]["fix"] and jobs[1]["role"] == "deep", jobs
     print("self-test ok")
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--json", action="store_true", help="supervised tasks from the wave and train")
     ap.add_argument("--cadence", action="store_true", help="print the periodic checks and their last run")
     ap.add_argument("--self-test", action="store_true", help="offline test on fixture data")
     opt = ap.parse_args()
@@ -242,8 +276,14 @@ def main():
     loop = ("STOPPED: " + (open(at("loop.stop")).read().strip() or "by hand") if os.path.exists(at("loop.stop"))
             else "supervised: tools/tick pid %s keeps one coordinator session" % pid if alive else "no supervisor: one interactive session")
     run = open(at("loop.run")).read().split() if os.path.exists(at("loop.run")) else []
-    wave = sh("tools/next", fail="tools/next failed:")
+    if os.path.exists(at("loop.runner")):
+        runner = open(at("loop.runner")).read().strip()
+        os.environ.setdefault("BIGBROTR_RUNNER", runner)
+        loop += " (" + runner + ")"
+    wave = sh("tools/next", *(["--json"] if opt.json else []), fail="tools/next failed:")
     prs = json.loads(sh("tools/merge-train", "--steps", fail="tools/merge-train --steps failed:", tries=TRIES))
+    if opt.json:
+        return print(json.dumps(work(json.loads(wave), prs, run)))
     head = sh("gh", "api", "repos/{owner}/{repo}/commits/dev", "--jq", ".sha")
     runs = json.loads(sh("gh", "run", "list", "--branch", "dev", "--limit", "10", "--json", "status,conclusion,headSha,updatedAt") or "[]")
     verified = sh("gh", "api", "repos/{owner}/{repo}/compare/main...dev", "--jq", '"\\(.base_commit.sha) \\(.ahead_by)"', tries=1).split()  # no main: fails

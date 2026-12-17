@@ -1,49 +1,189 @@
 #!/usr/bin/env python3
-"""Run a BigBrotr worker with the selected agent CLI."""
+"""Run one role in this checkout. Only the supervisor allocates worktrees."""
 
 import argparse
+import datetime
 import json
 import os
 from pathlib import Path
+import re
+import runpy
 import subprocess
+import sys
+import threading
+import time
 
 ROOT = Path(__file__).resolve().parent.parent
-ROLES = {"implementer": "workers", "planner": "deep", "reviewer": "review", "sweeper": "sweeper"}
 
 
-def launch(runner, role, model, effort):
+def common():
+    return (ROOT / subprocess.check_output(["git", "rev-parse", "--git-common-dir"], cwd=ROOT, text=True).strip()).resolve()
+
+
+def codex_hooks():
+    """Ask the installed CLI about the effective hook in this worktree before inference."""
+    with subprocess.Popen(["codex", "app-server"], cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True) as server:
+        timer = threading.Timer(15, server.kill)
+        timer.start()
+        try:
+            client = {"clientInfo": {"name": "bigbrotr", "version": "1"}, "capabilities": {"experimentalApi": True}}
+            for i, (method, params) in enumerate([("initialize", client), ("hooks/list", {"cwds": [str(ROOT)]})]):
+                print(json.dumps(dict(id=i, method=method, params=params)), file=server.stdin, flush=True)
+                for line in server.stdout:
+                    reply = json.loads(line)
+                    if reply.get("id") == i:
+                        break
+                else:
+                    return []
+                if "result" not in reply:
+                    return []
+            return [h for row in reply["result"]["data"] if not row["errors"] for h in row["hooks"]]
+        finally:
+            timer.cancel()
+            server.kill()
+
+
+def check(runner):
     if runner == "claude":
-        return ["claude", "--print", "--agent", role, "--model", model, "--effort", effort,
+        if not runpy.run_path(str(ROOT / "tools/tick"))["trusted"](common().parent):
+            sys.exit("tools/agent: open Claude Code in the main checkout and check project trust")
+    elif runner == "codex":
+        path = Path(".codex/hooks.json")
+        expected = json.loads((ROOT / path).read_text())["hooks"]["PreToolUse"][0]
+        if not any(h["eventName"] == "preToolUse" and h["enabled"] and h["trustStatus"] in ("trusted", "managed")
+                   and Path(h["sourcePath"]) in (ROOT / path, common().parent / path)
+                   and h["matcher"] == expected["matcher"] and h.get("command") == expected["hooks"][0]["command"]
+                   for h in codex_hooks()):
+            sys.exit("tools/agent: trust the project and review the project hook in Codex /hooks before launch")
+    else:
+        sys.exit("tools/agent: unsupported runner")
+
+
+def launch(runner, role, model, effort, agent):
+    if runner == "claude":
+        tools = "Read,Grep,Glob,Bash"
+        if role not in ("reviewer", "coordinator"):
+            tools += ",Edit,Write"
+        if role == "planner":
+            tools += ",WebSearch,WebFetch"
+        if agent["delegate"]:
+            tools += ",Agent"
+        return ["claude", "--print", "--setting-sources", "user", "--settings", str(ROOT / ".claude/settings.json"),
+                "--output-format", "json", "--tools", "" if role == "coordinator" else tools,
+                "--model", model, "--effort", effort, "--max-turns", str(agent["max_turns"]),
                 "--permission-mode", "bypassPermissions", "--permission-prompts", "none"]
-    return ["codex", "exec", "--sandbox", "danger-full-access", "-c", 'approval_policy="never"',
-            "--model", model, "-c", "model_reasoning_effort=" + json.dumps(effort), "-"]
+    argv = ["codex", "exec", "--json", "--sandbox", "danger-full-access", "-c", 'approval_policy="never"',
+            "--model", model, "-c", "model_reasoning_effort=" + json.dumps(effort)]
+    if not agent["delegate"]:
+        argv += ["--disable", "multi_agent", "--disable", "multi_agent_v2"]
+    return argv + ["-"]
+
+
+def result(runner, obj):
+    if runner == "claude":
+        u = obj.get("usage", {})
+        return (obj.get("result", ""), u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0),
+                u.get("cache_read_input_tokens", 0), u.get("output_tokens", 0))
+    u = obj.get("usage", {})
+    cached = u.get("cached_input_tokens", 0)
+    return "", u.get("input_tokens", 0) - cached, cached, u.get("output_tokens", 0)
+
+
+def execute(argv, prompt, env, budget, row):
+    answer, error, calls, complete = "", "", 0, False
+    with subprocess.Popen(argv, cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+        try:
+            child.stdin.write(prompt)
+            child.stdin.close()
+            for line in child.stdout:
+                event = json.loads(line)
+                if isinstance(event, list):
+                    event = event[-1]
+                kind, item = event.get("type"), event.get("item", {})
+                if kind == "item.started":
+                    calls += 1
+                    if calls > budget:
+                        child.kill()
+                        return 1, "worker action budget exhausted"
+                if kind == "item.completed" and item.get("type") == "agent_message":
+                    answer = item["text"]
+                if kind in ("error", "turn.failed"):
+                    error = str(event.get("message") or event.get("error"))
+                if kind in ("result", "turn.completed"):
+                    msg, fresh, cached, output = result(row["runner"], event)
+                    row.update(input=fresh, cached=cached, output=output)
+                    complete = not event.get("is_error")
+                    if kind == "result":
+                        answer = msg
+                        if not complete:
+                            error = msg
+            code = child.wait()
+        finally:
+            if child.poll() is None:
+                child.kill()
+    if code or not complete or not answer.strip():
+        limited = re.search(r"usage limit|rate.limit|quota|out of.*usage|hit your limit", error, re.I)
+        return (75 if limited else 1), ("usage limit" if limited else "worker failed or returned no final answer")
+    return 0, answer.strip()
+
+
+def self_test():
+    assert result("codex", {"usage": dict(input_tokens=19, cached_input_tokens=7, output_tokens=3)}) == ("", 12, 7, 3)
+    assert result("claude", {"usage": dict(input_tokens=9, cache_creation_input_tokens=3,
+                  cache_read_input_tokens=7, output_tokens=3)}) == ("", 12, 7, 3)
+    for runner in ("claude", "codex"):
+        args = launch(runner, "implementer", "example", "high", dict(max_turns=150, delegate=False))
+        assert args[0] == runner and "example" in args
+        assert ("danger-full-access" if runner == "codex" else "bypassPermissions") in args
+    print("self-test ok")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runner", choices=("claude", "codex"), default=os.environ.get("BIGBROTR_RUNNER", "claude"))
-    parser.add_argument("--model-role", choices=(*ROLES.values(), "light", "critical", "escalation"))
-    parser.add_argument("role", choices=ROLES)
-    parser.add_argument("brief", help="issue or PR number and the task to do")
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--runner", default=os.environ.get("BIGBROTR_RUNNER"))
+    parser.add_argument("--model-role")
+    parser.add_argument("--task", type=int, help="issue or PR number for local usage totals")
+    parser.add_argument("role", nargs="?")
+    parser.add_argument("brief", nargs="?")
     args = parser.parse_args()
-    if args.runner not in ("claude", "codex"):
-        parser.error("unsupported runner: " + args.runner)
-
-    env = dict(os.environ, BIGBROTR_RUNNER=args.runner)
-    profile = json.loads(subprocess.check_output([ROOT / "tools/profile", "--json"], cwd=ROOT, env=env))
-    model, effort = profile["models"][args.model_role or ROLES[args.role]].split("/")
-    prompt = args.brief.strip() + "\n"
-    if args.runner == "codex":
-        definition = ROOT / ".claude/agents" / (args.role + ".md")
-        _, separator, instructions = definition.read_text(encoding="utf-8").partition("\n---\n")
-        if not separator:
-            parser.error("worker instructions have no front matter")
-        prompt = instructions.strip() + "\n\nTask brief:\n" + prompt
+    if args.self_test:
+        return self_test()
+    cmd = [ROOT / "tools/profile", "--json"] + (["--runner", args.runner] if args.runner else [])
+    profile = json.loads(subprocess.check_output(cmd, cwd=ROOT))
+    runner = profile["runner"]
+    if args.check:
+        check(runner)
+        print(runner + " project check passed")
+        return 0
+    agents = dict(profile["agents"], coordinator=dict(role="coordinator", max_turns=3, delegate=False))
+    if args.role not in agents or not args.brief or not args.brief.strip():
+        parser.error("expected a role and a task brief")
+    agent = agents[args.role]
+    key = args.model_role or agent["role"]
+    if key not in profile["models"]:
+        parser.error("unknown model role")
+    check(runner)
+    model, effort = profile["models"][key].split("/")
+    env = dict(os.environ, **profile["worker_env"], BIGBROTR_RUNNER=runner, BIGBROTR_AGENT=args.role)
+    definition = ROOT / "tools/roles" / (args.role + ".md")
+    prompt = definition.read_text().strip() + "\n\nTask brief:\n" + args.brief.strip() + "\n"
+    argv = launch(runner, args.role, model, effort, agent)
+    start = time.monotonic()
+    row = dict(time=datetime.datetime.now(datetime.timezone.utc).isoformat(), task=args.task, agent=args.role,
+               runner=runner, role=key, model=model, effort=effort, exit=1)
+    log = common() / "agent-usage.jsonl"
     try:
-        return subprocess.run(launch(args.runner, args.role, model, effort), cwd=ROOT, env=env,
-                              input=prompt, text=True).returncode
-    except FileNotFoundError:
-        parser.error(args.runner + " executable not found")
+        code, message = execute(argv, prompt, env, agent["max_turns"], row)
+        row["exit"] = code
+        print(message, file=sys.stderr if code else sys.stdout)
+        return code
+    finally:
+        row["seconds"] = round(time.monotonic() - start, 2)
+        with log.open("a", encoding="utf-8") as stream:
+            print(json.dumps(row), file=stream)
 
 
 if __name__ == "__main__":

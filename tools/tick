@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """The supervisor of the coordinator session (docs/LOOP.md), and the small writes the coordinator needs.
 
-usage: tools/tick --start M[,M...]   write the milestones of the run (.git/loop.run) and clear a stop; then start
+usage: tools/tick --start M[,M...] --runner NAME  supervised workers with shared scheduling
+       tools/tick --resume [--runner NAME]      continue saved milestones after a stop
+       tools/tick --dry-run [--runner NAME]     print work without claims, inference or a train
+       tools/tick --start M[,M...]   write the milestones of the run (.git/loop.run) and clear a stop; then start
                                      "--supervise" in a detached tmux session when tmux exists, else print the command
        tools/tick --supervise        run the coordinator session in this terminal; start a fresh one when it ends
        tools/tick --restart          the coordinator, at a quiet point: end this session, the supervisor starts a fresh one
        tools/tick --stop TEXT        stop the run with a reason (.git/loop.stop); the supervisor ends the session and itself
        tools/tick --self-test
 
-The session: AGENT, an interactive Claude Code session whose first prompt is the self-paced /loop of a coordinator
+The original mode (no runner selected): AGENT, an interactive Claude Code session whose first prompt is the self-paced /loop of a coordinator
 turn (TICK_AGENT replaces it only in the self-test, with --test-timing; a real run ignores it with a line). It runs under "taskset -c CPUS" (cores 0-15: its agents' builds inherit the mask; the measurements own 16-27)
 when taskset exists, with TMPDIR=TMP (on /work: /tmp is RAM on this host). It needs a terminal that outlives the
 owner's: run --supervise under tmux, screen or a systemd user unit.
@@ -25,7 +28,8 @@ Tested: --self-test, with a stub agent; and by hand, a real session with the fla
 a command that the hook forbids was blocked by the hook, and nothing waited for a person. What did wait: the trust
 dialog of Claude Code in a folder it does not trust yet; --start warns when the repository is not trusted.
 """
-import argparse, datetime, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time
+from pathlib import Path
+import argparse, datetime, fcntl, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time
 
 # PERMISSION: the owner's choice. Every action runs with no prompt and no classifier; the subagents inherit the mode.
 # What still stops an action: the deny rules of .claude/settings.json and the hook, in every mode. What would still
@@ -47,8 +51,10 @@ def at(name):
     return os.path.join(ROOT, common or ".git", name)
 
 def write(name, text):
-    with open(at(name), "w") as f:
+    dest = Path(at(name))
+    with tempfile.NamedTemporaryFile(mode="w", dir=dest.parent, delete=False) as f:
         f.write(text + "\n")
+    os.replace(f.name, dest)
 
 def log(text):
     with open(at("loop.log"), "a") as f:
@@ -56,7 +62,7 @@ def log(text):
 
 def fallback_model():
     try:
-        run = subprocess.run([os.path.join(ROOT, "tools", "profile"), "--json"], cwd=ROOT, capture_output=True, text=True)
+        run = subprocess.run([os.path.join(ROOT, "tools", "profile"), "--json", "--runner", "claude"], cwd=ROOT, capture_output=True, text=True)
         return json.loads(run.stdout)["models"].get("coordinator_fallback", FALLBACK)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return FALLBACK
@@ -133,24 +139,82 @@ def trusted(path, config=None):
     path = os.path.realpath(path)
     return any(v.get("hasTrustDialogAccepted") and (path == k or path.startswith(k.rstrip("/") + "/")) for k, v in projects.items())
 
-def start(milestones):
-    write("loop.run", " ".join(m for m in milestones.replace(",", " ").split() if m))
-    for name in ("loop.stop", "loop.restart"):
-        os.path.exists(at(name)) and os.remove(at(name))
-    pid = open(at("loop.pid")).read().strip() if os.path.exists(at("loop.pid")) else ""
-    running = pid.isdigit() and "tick" in subprocess.run(["ps", "-p", pid, "-o", "command="], capture_output=True, text=True).stdout
+def exclusive():
+    lock = open(at("loop.lock"), "a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("tools/tick: supervisor active. Stop and wait for the workers to finish first.")
+    return lock
+
+
+def saved():
+    path = Path(at("loop.runner"))
+    return path.read_text().strip() if path.exists() else None
+
+
+def start(milestones, runner=None):
+    with exclusive():
+        pid = Path(at("loop.pid"))
+        number = pid.read_text().strip() if pid.exists() else ""
+        if number.isdigit() and "tick" in subprocess.run(["ps", "-p", number, "-o", "command="], capture_output=True, text=True).stdout:
+            sys.exit("tools/tick: supervisor already running")
+        if milestones is None:
+            if not Path(at("loop.run")).exists():
+                sys.exit("tools/tick: no run to resume")
+            milestones = Path(at("loop.run")).read_text()
+            runner = runner or saved()
+        stages = milestones.replace(",", " ").split()
+        if not stages or not all(re.fullmatch(r"[a-zA-Z0-9._-]+", m) for m in stages):
+            sys.exit("tools/tick: expected milestone identifiers, for example v0.2,v0.3")
+        if runner:
+            subprocess.run([os.path.join(ROOT, "tools/profile"), "--runner", runner, "--json"],
+                           cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+            write("loop.runner", runner)
+        else:
+            Path(at("loop.runner")).unlink(missing_ok=True)
+        write("loop.run", " ".join(stages))
+        for name in ("loop.stop", "loop.restart"):
+            Path(at(name)).unlink(missing_ok=True)
     cmd = "%s --supervise" % shlex.quote(ME)
-    if trusted(ROOT) is False:
+    if runner in (None, "claude") and trusted(ROOT) is False:
         print("warning: Claude Code has not trusted %s: the first session waits on the trust dialog. Run claude there once." % ROOT)
-    if running:
-        print("supervisor: running, pid %s" % pid)
-    elif shutil.which("tmux") and not os.environ.get("TICK_NO_TMUX"):
+    if shutil.which("tmux") and not os.environ.get("TICK_NO_TMUX"):
         name = "loop-" + os.path.basename(ROOT)
         subprocess.run(["tmux", "new-session", "-d", "-s", name, "-c", ROOT, cmd], check=True)
         print("supervisor: tmux session %s (attach: tmux attach -t %s)" % (name, name))
     else:
         print("supervisor: not started. In a terminal that outlives this session (tmux, screen): %s" % cmd)
-    print("run: %s\nstop: tools/tick --stop \"by hand\"\nresume: tools/tick --start %s" % (open(at("loop.run")).read().strip(), milestones))
+    print('run: %s (%s)\nstop: tools/tick --stop "by hand"\nresume: tools/tick --resume' %
+          (" ".join(stages), runner or "native Claude loop"))
+
+
+def portable(runner):
+    import dispatch
+    directory = Path(at("loop.run")).parent
+    os.chdir(ROOT)
+    os.environ.update(environment())
+    if shutil.which("taskset"):
+        subprocess.run(["taskset", "-pc", CPUS, str(os.getpid())], check=True)
+    def stop(reason):
+        write("loop.stop", reason)
+        log("stop: " + reason)
+    signal.signal(signal.SIGTERM, lambda *_: stop("terminated"))
+    signal.signal(signal.SIGINT, lambda *_: stop("interrupted"))
+    write("loop.pid", str(os.getpid()))
+    log("supervisor start: %s pid %d" % (runner, os.getpid()))
+    try:
+        again = dispatch.supervise(directory, runner, log, stop)
+    except Exception as error:
+        stop(str(error))
+        raise
+    finally:
+        (directory / "loop.pid").unlink(missing_ok=True)
+        log("supervisor end: " + runner)
+    if again:
+        (directory / "loop.restart").unlink(missing_ok=True)
+        os.execv(sys.executable, [sys.executable, ME, "--supervise"])
+
 
 def self_test():
     with tempfile.TemporaryDirectory() as tmp:
@@ -160,6 +224,7 @@ def self_test():
         shutil.copy(ME, os.path.join(tmp, "tools", "tick"))
         g = lambda name: os.path.join(tmp, ".git", name)
         env = dict(os.environ, TICK_NO_TMUX="1")
+        env.pop("BIGBROTR_RUNNER", None)
         tick = lambda *a: subprocess.run([sys.executable, os.path.join(tmp, "tools", "tick"), *a], env=env, capture_output=True, text=True)
         def supervised(agent, then=None, wait=3.0):
             env["TICK_AGENT"] = "sh -c %s claude" % shlex.quote(agent)  # $0 is the word claude: the model flags follow it
@@ -224,21 +289,43 @@ def self_test():
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--start", metavar="MILESTONES", help="write the run, clear a stop, start the supervisor")
-    ap.add_argument("--supervise", action="store_true", help="run and restart the coordinator session in this terminal")
-    ap.add_argument("--restart", action="store_true", help="end the coordinator session; the supervisor starts a fresh one")
-    ap.add_argument("--stop", metavar="TEXT", help="stop the run with this reason")
+    ap.add_argument("--runner", choices=("claude", "codex"), help="select the runner when starting or resuming")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--resume", action="store_true", help="reuse the saved milestones")
+    mode.add_argument("--dry-run", action="store_true", help="print jobs without running them")
+    mode.add_argument("--start", metavar="MILESTONES", help="write the run, clear a stop, start the supervisor")
+    mode.add_argument("--supervise", action="store_true", help="run and restart the coordinator session in this terminal")
+    mode.add_argument("--restart", action="store_true", help="end the coordinator session; the supervisor starts a fresh one")
+    mode.add_argument("--stop", metavar="TEXT", help="stop the run with this reason")
     ap.add_argument("--test-timing", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--self-test", action="store_true", help="offline test with a stub agent in a temporary directory")
     opt = ap.parse_args()
     if opt.self_test:
         return self_test()
-    if opt.start:
-        return start(opt.start)
+    if opt.dry_run:
+        from dispatch import snapshot
+        runner = opt.runner or saved() or os.environ.get("BIGBROTR_RUNNER")
+        if runner:
+            os.environ["BIGBROTR_RUNNER"] = runner
+        prof = json.loads(subprocess.check_output([os.path.join(ROOT, "tools/profile"), "--json"]))
+        wave = snapshot()
+        for job in wave["jobs"]:
+            if job["agent"] != "publish":
+                job["model"] = prof["models"][job.get("role") or prof["agents"][job["agent"]]["role"]]
+        return print(json.dumps(dict(wave, runner=prof["runner"]), indent=2))
+    if opt.start is not None or opt.resume:
+        return start(opt.start, opt.runner or (None if opt.resume else os.environ.get("BIGBROTR_RUNNER")))
+    if opt.runner:
+        ap.error("--runner requires --start, --resume or --dry-run")
     if opt.supervise:
         global TESTING
         TESTING = opt.test_timing
-        return supervise(*((0.1, 0, 2, 1) if opt.test_timing else ()))
+        with exclusive():
+            runner = saved()
+            if runner:
+                return portable(runner)
+            os.environ["BIGBROTR_RUNNER"] = "claude"
+            return supervise(*((0.1, 0, 2, 1) if opt.test_timing else ()))
     if opt.restart:
         return write("loop.restart", "the coordinator asked")
     if opt.stop:
